@@ -220,7 +220,9 @@ echo 'fpath+=(~/.zfunc)' >> ~/.zshrc
 
 Subcommands and their options complete, `--config` completes file paths,
 `completion` offers `bash`/`zsh`, and `forget`/`--show` offer the configured
-media ids (read from `nekopull list`, so they reflect `config.toml`).
+media ids (read from `nekopull list --ids`, so they reflect `config.toml`). In
+zsh each candidate is listed as `s1381 -- DAN DA DAN`; bash's readline cannot
+display per-candidate descriptions, so there the ids appear on their own.
 
 Exit status: `0` success, `1` a show or the client failed, `2` configuration
 problem.

@@ -1635,7 +1635,12 @@ def command_lookup(options: argparse.Namespace) -> int:
     return 0
 
 
-def command_list(config: Config) -> int:
+def command_list(config: Config, options: argparse.Namespace | None = None) -> int:
+    if getattr(options, "ids", False):
+        for show in config.shows:
+            title = config.annotations.get(show.media_id) or show.media_id
+            print(f"{show.media_id}\t{title}")
+        return 0
     for show in config.shows:
         display_name = config.annotations.get(show.media_id) or show.media_id
         display = {"video_types": "type", "allow_batch": "batch"}
@@ -1790,7 +1795,7 @@ _COMPLETIONS = {
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit"],
-        "list": [],
+        "list": ["--ids"],
         "annotate": ["--dry-run"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
@@ -1810,7 +1815,7 @@ def _bash_completion() -> str:
 # nekopull completion bash > ~/.local/share/bash-completion/completions/nekopull
 
 _nekopull_ids() {{
-    nekopull list 2>/dev/null | awk '{{print $1}}'
+    nekopull list --ids 2>/dev/null | cut -f1
 }}
 
 _nekopull() {{
@@ -1877,7 +1882,14 @@ _nekopull() {{
         return
     fi
     if [[ $cmd == forget && $cur != -* ]] || [[ $prev == --show ]]; then
-        compadd -- ${{(f)"$(nekopull list 2>/dev/null | awk '{{print $1}}')"}}
+        local -a shows
+        local id title
+        while IFS=$'\\t' read -r id title; do
+            [[ -z $id ]] && continue
+            title=${{${{title:-$id}}//:/\\\\:}}
+            shows+=("$id:$title")
+        done < <(nekopull list --ids 2>/dev/null)
+        (( ${{#shows}} )) && _describe 'show' shows
         return
     fi
     if [[ $cmd == completion ]]; then
@@ -1919,7 +1931,10 @@ def build_parser() -> argparse.ArgumentParser:
     lookup.set_defaults(func=lambda config, options: command_lookup(options))
 
     listing = subparsers.add_parser("list", help="print configured shows")
-    listing.set_defaults(func=lambda config, options: command_list(config))
+    listing.add_argument(
+        "--ids", action="store_true", help="print media_id<TAB>title rows (for completion)"
+    )
+    listing.set_defaults(func=command_list)
 
     annotate = subparsers.add_parser(
         "annotate", help="write nekoBT's title next to each media_id as a comment"

@@ -1085,6 +1085,27 @@ class CliTest(unittest.TestCase):
             for name in nekopull._COMPLETIONS["commands"]:
                 self.assertIn(name, text)
 
+    def test_completions_list_titles_for_the_menu(self):
+        bash_script = nekopull._bash_completion()
+        zsh_script = nekopull._zsh_completion()
+        self.assertIn("list --ids", bash_script)
+        self.assertIn("cut -f1", bash_script)
+        self.assertIn("list --ids", zsh_script)
+        self.assertIn("_describe 'show' shows", zsh_script)
+
+    def test_list_ids_prints_a_tab_separated_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"  # Canonical One\n\n'
+                '[[show]]\nmedia_id = "s2"\n',
+            )
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = nekopull.main(["--config", str(path), "list", "--ids"])
+            self.assertEqual(code, 0)
+            self.assertEqual(buffer.getvalue().splitlines(), ["s1\tCanonical One", "s2\ts2"])
+
     def test_parser_wires_commands(self):
         parser = nekopull.build_parser()
         self.assertEqual(parser.parse_args(["run", "--dry-run"]).dry_run, True)
