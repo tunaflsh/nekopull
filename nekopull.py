@@ -1152,6 +1152,11 @@ CREATE TABLE IF NOT EXISTS polls (
     media_id  TEXT PRIMARY KEY,
     polled_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS media (
+    media_id   TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -1223,6 +1228,18 @@ class State:
         """Forget when the show was last polled, so the next poll reads it all."""
         self._connection.execute("DELETE FROM polls WHERE media_id = ?", (media_id,))
         self._connection.commit()
+
+    def record_media(self, media_id: str, title: str) -> None:
+        """Remember the title nekoBT uses, for completion and later display."""
+        self._connection.execute(
+            "INSERT OR REPLACE INTO media (media_id, title, updated_at) VALUES (?, ?, ?)",
+            (media_id, title, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        )
+        self._connection.commit()
+
+    def media_titles(self) -> dict[str, str]:
+        rows = self._connection.execute("SELECT media_id, title FROM media").fetchall()
+        return {row[0]: row[1] for row in rows}
 
     def count(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
         if episode is None:
@@ -1587,6 +1604,8 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                 failures += 1
                 continue
             label = feed_title or show.media_id
+            if not dry_run and feed_title:
+                state.record_media(show.media_id, feed_title)
             picks = select(
                 releases, settings, media_id=show.media_id, state=state, begin=show.begin
             )
@@ -1661,6 +1680,16 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
                 with State(config.state_path, readonly=True) as state:
                     for season, episode in state.episodes(options.episodes):
                         print(f"S{season:02d}E{episode:02d}")
+            except sqlite3.Error as exc:
+                LOG.debug("cannot read %s: %s", config.state_path, exc)
+        return 0
+    if getattr(options, "titles", False):
+        # Titles come from the polls, never from the config annotations.
+        if config.state_path.exists():
+            try:
+                with State(config.state_path, readonly=True) as state:
+                    for media_id, title in sorted(state.media_titles().items()):
+                        print(f"{media_id}\t{title}")
             except sqlite3.Error as exc:
                 LOG.debug("cannot read %s: %s", config.state_path, exc)
         return 0
@@ -1818,7 +1847,7 @@ _COMPLETIONS = {
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit"],
-        "list": ["--episodes"],
+        "list": ["--episodes", "--titles"],
         "annotate": ["--dry-run"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
@@ -2043,8 +2072,12 @@ _nekopull_show_arg() {
 
 _nekopull_shows() {
     local cur=${words[CURRENT]}
-    local -a ids cand
-    local id
+    local -a ids shows cand
+    local -A titles
+    local id title
+    while IFS=$'\t' read -r id title; do
+        [[ -n $id ]] && titles[$id]=$title
+    done < <(_nekopull_list --titles)
     ids=(${(f)"$(_nekopull_ids)"})
     (( $#ids )) || return 1
     if [[ $cur == --show=* ]]; then
@@ -2052,10 +2085,19 @@ _nekopull_shows() {
             cand+=("--show=$id")
         done
         compadd -a cand
-    else
-        compadd -a ids
+        return 0
     fi
-    return 0
+    for id in $ids; do
+        title=${titles[$id]:-}
+        if [[ -z $title ]]; then
+            shows+=("$id")
+        else
+            title=${title//\\/\\\\}
+            title=${title//:/\\:}
+            shows+=("$id:$title")
+        fi
+    done
+    _describe 'show' shows
 }
 
 _nekopull() {
@@ -2164,6 +2206,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--episodes",
         metavar="MEDIA_ID",
         help="print recorded episodes of one show as S03E09 lines (for completion)",
+    )
+    listing.add_argument(
+        "--titles",
+        action="store_true",
+        help="print media_id<TAB>title from the state, not from annotations",
     )
     listing.set_defaults(func=command_list)
 

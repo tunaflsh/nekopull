@@ -987,6 +987,51 @@ class CommandsTest(unittest.TestCase):
                 self.assertEqual(state.episodes("s1"), [(1, 1), (1, 2), (2, 1)])
                 self.assertEqual(state.episodes("nope"), [])
 
+    def test_state_remembers_media_titles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.db"
+            with nekopull.State(path) as state:
+                self.assertEqual(state.media_titles(), {})
+                state.record_media("s1", "First")
+                state.record_media("s2", "Second")
+                state.record_media("s1", "Renamed")
+            with nekopull.State(path) as state:
+                self.assertEqual(state.media_titles(), {"s1": "Renamed", "s2": "Second"})
+
+    def test_list_titles_prints_state_titles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = "{Path(tmp) / "state.db"}"\n\n'
+                '[[show]]\nmedia_id = "s1"  # Annotation Title\n',
+            )
+            config = load_config(path, migrate=False)
+            with State(config.state_path) as state:
+                state.record_media("s1", "State Title")
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = nekopull.main(["--config", str(path), "list", "--titles"])
+            self.assertEqual(code, 0)
+            self.assertEqual(buffer.getvalue().splitlines(), ["s1\tState Title"])
+            self.assertNotIn("Annotation Title", buffer.getvalue())
+
+    def test_list_titles_never_creates_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "missing.db"
+            path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = "{state_path}"\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = nekopull.main(["--config", str(path), "list", "--titles"])
+            self.assertEqual(code, 0)
+            self.assertEqual(buffer.getvalue(), "")
+            self.assertFalse(state_path.exists())
+
     def test_list_episodes_prints_recorded_specs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
@@ -1048,6 +1093,29 @@ class CommandsTest(unittest.TestCase):
             with State(config.state_path) as state:
                 self.assertFalse(state.has_episode("s1", 1, 1))
                 self.assertIsNone(state.last_poll("s1"))
+
+    def test_a_run_records_the_media_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(dry_run=False, show=None)
+            client = SimpleNamespace(add=lambda magnet, tags: "added")
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([make_release()], "Canonical Title")
+            ), mock.patch("nekopull.make_client", return_value=client):
+                self.assertEqual(nekopull.command_run(config, options), 0)
+            with State(config.state_path) as state:
+                self.assertEqual(state.media_titles(), {"s1": "Canonical Title"})
+
+    def test_a_dry_run_does_not_record_the_media_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(dry_run=True, show=None)
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([make_release()], "Canonical Title")
+            ), mock.patch("nekopull.make_client", side_effect=AssertionError("client used")):
+                self.assertEqual(nekopull.command_run(config, options), 0)
+            with State(config.state_path) as state:
+                self.assertEqual(state.media_titles(), {})
 
     def test_a_successful_run_records_the_poll(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1140,6 +1208,10 @@ class CliTest(unittest.TestCase):
         self.assertIn("--config) _nekopull_files", bash_script)
         self.assertIn("prev == --episode", zsh_script)
         self.assertIn('--episode) [[ "$cmd" == "forget" ]]', bash_script)
+        self.assertIn("list --titles", zsh_script)
+        self.assertIn("_describe 'show' shows", zsh_script)
+        self.assertIn(r"title=${title//\\/\\\\}", zsh_script)
+        self.assertIn(r"title=${title//:/\\:}", zsh_script)
 
     def test_list_episodes_never_creates_state(self):
         with tempfile.TemporaryDirectory() as tmp:
