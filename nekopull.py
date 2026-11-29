@@ -1785,6 +1785,120 @@ def command_verify(config: Config) -> int:
     return 1 if failures else 0
 
 
+_COMPLETIONS = {
+    "global": ["--config", "--version", "-v", "--verbose"],
+    "commands": {
+        "run": ["--dry-run", "--show"],
+        "lookup": ["--limit"],
+        "list": [],
+        "annotate": ["--dry-run"],
+        "forget": ["--episode", "--dry-run"],
+        "daemon": ["--interval", "--dry-run"],
+        "verify": [],
+        "completion": [],
+    },
+}
+
+
+def _bash_completion() -> str:
+    names = " ".join(_COMPLETIONS["commands"])
+    cases = "\n".join(
+        f'        {name}) opts="{" ".join(options)}" ;;'
+        for name, options in _COMPLETIONS["commands"].items()
+    )
+    return f"""# bash completion for nekopull
+# nekopull completion bash > ~/.local/share/bash-completion/completions/nekopull
+
+_nekopull_ids() {{
+    nekopull list 2>/dev/null | awk '{{print $1}}'
+}}
+
+_nekopull() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    local prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    local cmd="" opts="" word i
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        word="${{COMP_WORDS[i]}}"
+        case "$word" in
+            run|lookup|list|annotate|forget|daemon|verify|completion) cmd="$word"; break ;;
+        esac
+    done
+    if [[ -z "$cmd" ]]; then
+        COMPREPLY=($(compgen -W "{names} {" ".join(_COMPLETIONS["global"])}" -- "$cur"))
+        return 0
+    fi
+    if [[ "$prev" == "--config" ]]; then
+        COMPREPLY=($(compgen -f -- "$cur"))
+        return 0
+    fi
+    if {{ [[ "$cmd" == "forget" && "$cur" != -* ]] || [[ "$prev" == "--show" ]]; }}; then
+        COMPREPLY=($(compgen -W "$(_nekopull_ids)" -- "$cur"))
+        return 0
+    fi
+    if [[ "$cmd" == "completion" ]]; then
+        COMPREPLY=($(compgen -W "bash zsh" -- "$cur"))
+        return 0
+    fi
+    case "$cmd" in
+{cases}
+    esac
+    COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+}}
+
+complete -F _nekopull nekopull
+"""
+
+
+def _zsh_completion() -> str:
+    cases = "\n".join(
+        f"        {name}) opts=({' '.join(options)});;"
+        if options
+        else f"        {name}) opts=();;"
+        for name, options in _COMPLETIONS["commands"].items()
+    )
+    names = " ".join(_COMPLETIONS["commands"])
+    return f"""#compdef nekopull
+# nekopull completion zsh > ~/.zfunc/_nekopull
+
+_nekopull() {{
+    local cmd="" cur="${{words[CURRENT]}}" prev="${{words[CURRENT-1]}}" word
+    local -a opts
+    for word in ${{words[2,-2]}}; do
+        case $word in
+            run|lookup|list|annotate|forget|daemon|verify|completion) cmd=$word; break ;;
+        esac
+    done
+    if [[ -z $cmd ]]; then
+        compadd -- {names} {" ".join(_COMPLETIONS["global"])}
+        return
+    fi
+    if [[ $prev == --config ]]; then
+        _files
+        return
+    fi
+    if [[ $cmd == forget && $cur != -* ]] || [[ $prev == --show ]]; then
+        compadd -- ${{(f)"$(nekopull list 2>/dev/null | awk '{{print $1}}')"}}
+        return
+    fi
+    if [[ $cmd == completion ]]; then
+        compadd -- bash zsh
+        return
+    fi
+    case $cmd in
+{cases}
+    esac
+    compadd -a opts
+}}
+
+_nekopull "$@"
+"""
+
+
+def command_completion(config: Config | None, options: argparse.Namespace) -> int:
+    sys.stdout.write(_bash_completion() if options.shell == "bash" else _zsh_completion())
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nekopull", description="Watch nekoBT for new episodes of the shows you follow."
@@ -1839,6 +1953,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify = subparsers.add_parser("verify", help="check the API key, nekoBT and the client")
     verify.set_defaults(func=lambda config, options: command_verify(config))
+
+    completion = subparsers.add_parser(
+        "completion", help="print a shell completion script"
+    )
+    completion.add_argument("shell", choices=["bash", "zsh"])
+    completion.set_defaults(func=command_completion)
     return parser
 
 
@@ -1860,8 +1980,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(options.config, migrate=migrate, resolve=resolve)
     except ConfigError as exc:
-        if options.command == "lookup":
-            config = None  # lookup talks to nekoBT's public search only
+        if options.command in {"lookup", "completion"}:
+            config = None  # neither needs a config file
         else:
             print(f"error: {exc}", file=sys.stderr)
             return 2

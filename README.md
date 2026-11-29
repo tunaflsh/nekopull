@@ -198,11 +198,29 @@ back in the file and it will be stored again.
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
 | `nekopull forget MEDIA_ID [--episode S03E09]` | drop recorded state so the next poll offers an episode again |
 | `nekopull verify` | check the API key, nekoBT and the client |
+| `nekopull completion bash\|zsh` | print a shell completion script |
 
 `forget` only touches nekopull's own state. The torrent stays in the client, so
 a forgotten episode comes back as `torrent-duplicate` unless you remove it
 there too; forgetting a whole show also clears its poll marker, so the next run
 reads that show's catalogue from the start.
+
+### Shell completion
+
+```sh
+# bash: bash-completion picks this up on the next shell
+mkdir -p ~/.local/share/bash-completion/completions
+nekopull completion bash > ~/.local/share/bash-completion/completions/nekopull
+
+# zsh: add to fpath, then start a new shell
+mkdir -p ~/.zfunc
+nekopull completion zsh > ~/.zfunc/_nekopull
+echo 'fpath+=(~/.zfunc)' >> ~/.zshrc
+```
+
+Subcommands and their options complete, `--config` completes file paths,
+`completion` offers `bash`/`zsh`, and `forget`/`--show` offer the configured
+media ids (read from `nekopull list`, so they reflect `config.toml`).
 
 Exit status: `0` success, `1` a show or the client failed, `2` configuration
 problem.

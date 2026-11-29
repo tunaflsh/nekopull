@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import argparse
 import http.server
 import io
 import json
@@ -1053,6 +1054,37 @@ class CommandsTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_completions_cover_the_parser(self):
+        parser = nekopull.build_parser()
+        subparsers = next(
+            action
+            for action in parser._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        self.assertEqual(set(subparsers.choices), set(nekopull._COMPLETIONS["commands"]))
+        for name, sub in subparsers.choices.items():
+            offered = {
+                option
+                for action in sub._actions
+                for option in action.option_strings
+                if option not in {"-h", "--help"}
+            }
+            self.assertEqual(offered, set(nekopull._COMPLETIONS["commands"][name]))
+
+    def test_completion_scripts_are_printed(self):
+        for shell, marker in (
+            ("bash", "complete -F _nekopull nekopull"),
+            ("zsh", "#compdef nekopull"),
+        ):
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = nekopull.command_completion(None, SimpleNamespace(shell=shell))
+            self.assertEqual(code, 0)
+            text = buffer.getvalue()
+            self.assertIn(marker, text)
+            for name in nekopull._COMPLETIONS["commands"]:
+                self.assertIn(name, text)
+
     def test_parser_wires_commands(self):
         parser = nekopull.build_parser()
         self.assertEqual(parser.parse_args(["run", "--dry-run"]).dry_run, True)
