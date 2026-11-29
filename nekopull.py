@@ -979,7 +979,9 @@ def load_config(
     interval = str(raw.get("interval", "1d"))
     _parse_interval(interval)  # validated here so a typo fails at load
 
-    state_path = Path(raw.get("state_path", path.parent / "state.db"))
+    # Default to the XDG state directory, not next to the config: the state is
+    # not portable between machines and must survive a reboot.
+    state_path = Path(raw.get("state_path", STATE_PATH))
     return Config(
         apikey,
         apikey_source,

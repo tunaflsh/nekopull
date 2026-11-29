@@ -418,7 +418,7 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config.shows[0].media_id, "s1")
             self.assertEqual(config.client.type, "transmission")
             self.assertTrue(config.defaults.private_magnet)
-            self.assertEqual(config.state_path, path.parent / "state.db")
+            self.assertEqual(config.state_path, nekopull.STATE_PATH)
 
     def test_show_override_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -919,7 +919,8 @@ class HttpTest(unittest.TestCase):
 
 class CommandsTest(unittest.TestCase):
     def _config(self, tmp: str, shows: str = '[[show]]\nmedia_id = "s1"\n'):
-        return load_config(write_config(tmp, 'apikey = "k"\n\n' + shows), migrate=False)
+        body = f'apikey = "k"\nstate_path = "{Path(tmp) / "state.db"}"\n\n' + shows
+        return load_config(write_config(tmp, body), migrate=False)
 
     def test_select_shows_by_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:
