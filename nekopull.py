@@ -1196,6 +1196,37 @@ class State:
         )
         self._connection.commit()
 
+    def forget(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
+        """Drop recorded grabs for a show, or for one episode of it."""
+        if episode is None:
+            cursor = self._connection.execute(
+                "DELETE FROM grabbed WHERE media_id = ?", (media_id,)
+            )
+        else:
+            cursor = self._connection.execute(
+                "DELETE FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
+                (media_id, episode[0], episode[1]),
+            )
+        self._connection.commit()
+        return cursor.rowcount
+
+    def reset_poll(self, media_id: str) -> None:
+        """Forget when the show was last polled, so the next poll reads it all."""
+        self._connection.execute("DELETE FROM polls WHERE media_id = ?", (media_id,))
+        self._connection.commit()
+
+    def count(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
+        if episode is None:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM grabbed WHERE media_id = ?", (media_id,)
+            ).fetchone()
+        else:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
+                (media_id, episode[0], episode[1]),
+            ).fetchone()
+        return row[0] if row else 0
+
     def has_episode(self, media_id: str, season: int, episode: int) -> bool:
         row = self._connection.execute(
             "SELECT 1 FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
@@ -1620,6 +1651,48 @@ def command_list(config: Config) -> int:
     return 0
 
 
+def _forget_episode(spec: str) -> tuple[int, int]:
+    text = str(spec).strip()
+    match = _BEGIN_SEASON.match(text) or _BEGIN_CROSS.match(text)
+    if not match or match.group(2) is None:
+        raise ConfigError(f"episode must look like S03E09 or 3x09 (got {spec!r})")
+    return int(match.group(1)), int(match.group(2))
+
+
+def command_forget(config: Config, options: argparse.Namespace) -> int:
+    """Drop recorded state so the next poll offers the episodes again."""
+    episodes = [_forget_episode(spec) for spec in options.episode or []]
+    known = {show.media_id.lower() for show in config.shows}
+    verb = "would forget" if options.dry_run else "forgot"
+    with State(config.state_path) as state:
+        for media_id in options.shows:
+            note = "" if media_id.lower() in known else " (not in the config)"
+            if episodes:
+                for episode in episodes:
+                    if options.dry_run:
+                        removed = state.count(media_id, episode)
+                    else:
+                        removed = state.forget(media_id, episode)
+                        state.reset_poll(media_id)
+                    label = f"{media_id} S{episode[0]:02d}E{episode[1]:02d}"
+                    if removed:
+                        print(f"{verb} {label}{note}")
+                    else:
+                        print(f"{label}: no recorded grab{note}")
+                continue
+            if options.dry_run:
+                removed = state.count(media_id)
+            else:
+                removed = state.forget(media_id)
+                state.reset_poll(media_id)
+            if removed:
+                print(f"{verb} {media_id}{note}: {removed} episode(s) and the poll marker")
+            else:
+                print(f"{verb} {media_id}{note}: nothing recorded, poll marker cleared")
+    print("the torrents themselves are untouched; the next poll re-offers them")
+    return 0
+
+
 def command_annotate(config: Config, options: argparse.Namespace) -> int:
     """Rewrite the trailing comment on each media_id line with nekoBT's title."""
     path = options.config
@@ -1739,6 +1812,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     annotate.add_argument("--dry-run", action="store_true", help="report without rewriting")
     annotate.set_defaults(func=command_annotate)
+
+    forget = subparsers.add_parser(
+        "forget", help="drop recorded grabs so the next poll offers them again"
+    )
+    forget.add_argument("shows", nargs="+", metavar="MEDIA_ID", help="show ids to forget")
+    forget.add_argument(
+        "--episode",
+        action="append",
+        metavar="S03E09",
+        help="forget one episode instead of the whole show (repeatable)",
+    )
+    forget.add_argument("--dry-run", action="store_true", help="report without changing state")
+    forget.set_defaults(func=command_forget)
 
     daemon = subparsers.add_parser(
         "daemon", help="poll continuously, resolving credentials only once"

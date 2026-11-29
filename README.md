@@ -196,7 +196,13 @@ back in the file and it will be stored again.
 | `nekopull lookup TEXT` | find show ids |
 | `nekopull list` | show configuration and overrides |
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
+| `nekopull forget MEDIA_ID [--episode S03E09]` | drop recorded state so the next poll offers an episode again |
 | `nekopull verify` | check the API key, nekoBT and the client |
+
+`forget` only touches nekopull's own state. The torrent stays in the client, so
+a forgotten episode comes back as `torrent-duplicate` unless you remove it
+there too; forgetting a whole show also clears its poll marker, so the next run
+reads that show's catalogue from the start.
 
 Exit status: `0` success, `1` a show or the client failed, `2` configuration
 problem.

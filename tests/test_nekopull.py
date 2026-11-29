@@ -922,6 +922,73 @@ class CommandsTest(unittest.TestCase):
         body = f'apikey = "k"\nstate_path = "{Path(tmp) / "state.db"}"\n\n' + shows
         return load_config(write_config(tmp, body), migrate=False)
 
+    def test_forget_clears_the_show_and_its_poll_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(shows=["s1"], episode=None, dry_run=False)
+            with State(config.state_path) as state:
+                state.record("s1", make_release(season=1, episode=1))
+                state.record("s1", make_release(season=1, episode=2, infohash="b"))
+                state.mark_polled("s1", 1234)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.command_forget(config, options), 0)
+            with State(config.state_path) as state:
+                self.assertFalse(state.has_episode("s1", 1, 1))
+                self.assertFalse(state.has_episode("s1", 1, 2))
+                self.assertIsNone(state.last_poll("s1"))
+
+    def test_forget_one_episode_keeps_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(shows=["s1"], episode=["S01E02"], dry_run=False)
+            with State(config.state_path) as state:
+                state.record("s1", make_release(season=1, episode=1))
+                state.record("s1", make_release(season=1, episode=2, infohash="b"))
+                state.mark_polled("s1", 1234)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.command_forget(config, options), 0)
+            with State(config.state_path) as state:
+                self.assertTrue(state.has_episode("s1", 1, 1))
+                self.assertFalse(state.has_episode("s1", 1, 2))
+                self.assertIsNone(state.last_poll("s1"))
+
+    def test_forget_dry_run_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(shows=["s1"], episode=None, dry_run=True)
+            with State(config.state_path) as state:
+                state.record("s1", make_release(season=1, episode=1))
+                state.mark_polled("s1", 1234)
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                self.assertEqual(nekopull.command_forget(config, options), 0)
+            self.assertIn("would forget", buffer.getvalue())
+            with State(config.state_path) as state:
+                self.assertTrue(state.has_episode("s1", 1, 1))
+                self.assertEqual(state.last_poll("s1"), 1234)
+
+    def test_forget_rejects_a_bad_episode_spec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(shows=["s1"], episode=["later"], dry_run=False)
+            with self.assertRaises(ConfigError):
+                nekopull.command_forget(config, options)
+            options = SimpleNamespace(shows=["s1"], episode=["S01"], dry_run=False)
+            with self.assertRaises(ConfigError):
+                nekopull.command_forget(config, options)
+
+    def test_forget_needs_no_keyring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "libsecret"\n'
+                f'state_path = "{Path(tmp) / "state.db"}"\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "forget", "s1"]), 0)
+
     def test_select_shows_by_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._config(
