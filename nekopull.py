@@ -910,6 +910,12 @@ def load_config(
         media_id = entry.get("media_id")
         if not media_id:
             raise ConfigError(f"{path}: show #{index} is missing `media_id`")
+        if re.search(r"\s", str(media_id)):
+            # completion reads ids as tab-separated records, and argparse takes
+            # them as bare words, so an id may not contain whitespace.
+            raise ConfigError(
+                f"{path}: show #{index}: `media_id` must not contain whitespace"
+            )
         for boolean_key in ("batch", "private_magnet", *_TOGGLE_KEYS):
             if boolean_key in entry and not isinstance(entry[boolean_key], bool):
                 raise ConfigError(
@@ -1152,8 +1158,11 @@ CREATE TABLE IF NOT EXISTS polls (
 class State:
     """Remembers which releases and episodes were already handed off."""
 
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, *, readonly: bool = False):
         path = Path(path)
+        if readonly:
+            self._connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(path)
         self._connection.executescript(_SCHEMA)
@@ -1226,6 +1235,15 @@ class State:
                 (media_id, episode[0], episode[1]),
             ).fetchone()
         return row[0] if row else 0
+
+    def episodes(self, media_id: str) -> list[tuple[int, int]]:
+        """Recorded episodes of a show, oldest first, packs excluded."""
+        rows = self._connection.execute(
+            "SELECT DISTINCT season, episode FROM grabbed"
+            " WHERE media_id = ? AND episode > 0 ORDER BY season, episode",
+            (media_id,),
+        ).fetchall()
+        return [(row[0], row[1]) for row in rows]
 
     def has_episode(self, media_id: str, season: int, episode: int) -> bool:
         row = self._connection.execute(
@@ -1636,10 +1654,15 @@ def command_lookup(options: argparse.Namespace) -> int:
 
 
 def command_list(config: Config, options: argparse.Namespace | None = None) -> int:
-    if getattr(options, "ids", False):
-        for show in config.shows:
-            title = config.annotations.get(show.media_id) or show.media_id
-            print(f"{show.media_id}\t{title}")
+    if getattr(options, "episodes", None):
+        # Completion calls this with TAB: never create, migrate or lock state.
+        if config.state_path.exists():
+            try:
+                with State(config.state_path, readonly=True) as state:
+                    for season, episode in state.episodes(options.episodes):
+                        print(f"S{season:02d}E{episode:02d}")
+            except sqlite3.Error as exc:
+                LOG.debug("cannot read %s: %s", config.state_path, exc)
         return 0
     for show in config.shows:
         display_name = config.annotations.get(show.media_id) or show.media_id
@@ -1795,7 +1818,7 @@ _COMPLETIONS = {
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit"],
-        "list": ["--ids"],
+        "list": ["--episodes"],
         "annotate": ["--dry-run"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
@@ -1805,105 +1828,309 @@ _COMPLETIONS = {
 }
 
 
+_COMPLETION_NAMES = " ".join(_COMPLETIONS["commands"])
+_COMPLETION_GLOBALS = " ".join(_COMPLETIONS["global"])
+_COMPLETION_BASH_CASES = "\n".join(
+    f'        {name}) opts="{" ".join(options)}" ;;' if options else f'        {name}) opts="" ;;'
+    for name, options in _COMPLETIONS["commands"].items()
+)
+_COMPLETION_ZSH_CASES = "\n".join(
+    f"        {name}) opts=({' '.join(options)});;" if options else f"        {name}) opts=();;"
+    for name, options in _COMPLETIONS["commands"].items()
+)
+
+
 def _bash_completion() -> str:
-    names = " ".join(_COMPLETIONS["commands"])
-    cases = "\n".join(
-        f'        {name}) opts="{" ".join(options)}" ;;'
-        for name, options in _COMPLETIONS["commands"].items()
-    )
-    return f"""# bash completion for nekopull
+    template = r"""# bash completion for nekopull
 # nekopull completion bash > ~/.local/share/bash-completion/completions/nekopull
 
-_nekopull_ids() {{
-    nekopull list --ids 2>/dev/null | cut -f1
-}}
-
-_nekopull() {{
-    local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    local prev="${{COMP_WORDS[COMP_CWORD-1]}}"
-    local cmd="" opts="" word i
+_nekopull_config() {
+    local i word
     for ((i = 1; i < COMP_CWORD; i++)); do
-        word="${{COMP_WORDS[i]}}"
+        word="${COMP_WORDS[i]}"
         case "$word" in
+            --config) printf '%s\n' "${COMP_WORDS[i+1]}"; return ;;
+            --config=*) printf '%s\n' "${word#--config=}"; return ;;
+        esac
+    done
+}
+
+_nekopull_list() {
+    local config
+    config="$(_nekopull_config)"
+    if [[ -n "$config" ]]; then
+        nekopull --config "$config" list "$@" 2>/dev/null
+    else
+        nekopull list "$@" 2>/dev/null
+    fi
+}
+
+_nekopull_ids() {
+    _nekopull_list | awk '{print $1}'
+}
+
+_nekopull_episodes() {
+    local show
+    show="$(_nekopull_show_arg)"
+    [[ -n "$show" ]] || return 0
+    _nekopull_list --episodes "$show"
+}
+
+_nekopull_show_arg() {
+    local i=1 word
+    while (( i < COMP_CWORD )); do
+        [[ "${COMP_WORDS[i]}" == "forget" ]] && break
+        (( i++ ))
+    done
+    (( i++ ))
+    while (( i < COMP_CWORD )); do
+        word="${COMP_WORDS[i]}"
+        case "$word" in
+            --episode|--show|--episodes|--config)
+                if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi ;;
+            -*) (( i++ )) ;;
+            *) printf '%s\n' "$word"; return ;;
+        esac
+    done
+}
+
+_nekopull_offer() {
+    local cur="$1" candidate
+    shift
+    COMPREPLY=()
+    for candidate in "$@"; do
+        [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
+    done
+}
+
+_nekopull_lines() {
+    local cur="$1" line
+    shift
+    COMPREPLY=()
+    while IFS= read -r line; do
+        [[ -n "$line" && $line == "$cur"* ]] && COMPREPLY+=("$line")
+    done < <("$@")
+}
+
+_nekopull_files() {
+    local cur="$1" file
+    COMPREPLY=()
+    compopt -o filenames 2>/dev/null
+    while IFS= read -r file; do
+        COMPREPLY+=("$file")
+    done < <(compgen -f -- "$cur")
+}
+
+_nekopull() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local opt="" cmd="" opts="" word i
+    if [[ "$prev" == "--config" ]]; then
+        _nekopull_files "$cur"
+        return 0
+    fi
+    if [[ "$prev" == "=" ]]; then
+        opt="${COMP_WORDS[COMP_CWORD-2]}"
+        case "$opt" in
+            --config) _nekopull_files "$cur"; return 0 ;;
+            --show|--episodes) _nekopull_lines "$cur" _nekopull_ids; return 0 ;;
+            --episode) _nekopull_lines "$cur" _nekopull_episodes; return 0 ;;
+            --interval) _nekopull_offer "$cur" 30m 1h 6h 1d; return 0 ;;
+            --limit) return 0 ;;
+        esac
+    fi
+    i=1
+    while (( i < COMP_CWORD )); do
+        word="${COMP_WORDS[i]}"
+        case "$word" in
+            --config) (( i += 2 )) ;;
             run|lookup|list|annotate|forget|daemon|verify|completion) cmd="$word"; break ;;
+            *) (( i++ )) ;;
         esac
     done
     if [[ -z "$cmd" ]]; then
-        COMPREPLY=($(compgen -W "{names} {" ".join(_COMPLETIONS["global"])}" -- "$cur"))
+        if [[ "$cur" == -* ]]; then
+            _nekopull_offer "$cur" @GLOBALS@
+        else
+            _nekopull_offer "$cur" @NAMES@
+        fi
         return 0
     fi
-    if [[ "$prev" == "--config" ]]; then
-        COMPREPLY=($(compgen -f -- "$cur"))
-        return 0
-    fi
-    if {{ [[ "$cmd" == "forget" && "$cur" != -* ]] || [[ "$prev" == "--show" ]]; }}; then
-        COMPREPLY=($(compgen -W "$(_nekopull_ids)" -- "$cur"))
-        return 0
-    fi
-    if [[ "$cmd" == "completion" ]]; then
-        COMPREPLY=($(compgen -W "bash zsh" -- "$cur"))
+    case "$prev" in
+        --show) [[ "$cmd" == "run" ]] && { _nekopull_lines "$cur" _nekopull_ids; return 0; } ;;
+        --episodes) [[ "$cmd" == "list" ]] && { _nekopull_lines "$cur" _nekopull_ids; return 0; } ;;
+        --episode) [[ "$cmd" == "forget" ]] && { _nekopull_lines "$cur" _nekopull_episodes; return 0; } ;;
+        --interval) [[ "$cmd" == "daemon" ]] && { _nekopull_offer "$cur" 30m 1h 6h 1d; return 0; } ;;
+        --limit) [[ "$cmd" == "lookup" ]] && return 0 ;;
+    esac
+    if [[ "$cur" == -* ]]; then
+        case "$cmd" in
+@BASH_CASES@
+        esac
+        _nekopull_offer "$cur" $opts
         return 0
     fi
     case "$cmd" in
-{cases}
+        forget)
+            _nekopull_lines "$cur" _nekopull_ids ;;
+        completion)
+            if [[ "$prev" != "bash" && "$prev" != "zsh" ]]; then
+                _nekopull_offer "$cur" bash zsh
+            fi ;;
     esac
-    COMPREPLY=($(compgen -W "$opts" -- "$cur"))
-}}
+    return 0
+}
 
 complete -F _nekopull nekopull
 """
+    return template.replace("@NAMES@", _COMPLETION_NAMES).replace("@GLOBALS@", _COMPLETION_GLOBALS).replace(
+        "@BASH_CASES@", _COMPLETION_BASH_CASES
+    )
 
 
 def _zsh_completion() -> str:
-    cases = "\n".join(
-        f"        {name}) opts=({' '.join(options)});;"
-        if options
-        else f"        {name}) opts=();;"
-        for name, options in _COMPLETIONS["commands"].items()
-    )
-    names = " ".join(_COMPLETIONS["commands"])
-    return f"""#compdef nekopull
+    template = r"""#compdef nekopull
 # nekopull completion zsh > ~/.zfunc/_nekopull
 
-_nekopull() {{
-    local cmd="" cur="${{words[CURRENT]}}" prev="${{words[CURRENT-1]}}" word
-    local -a opts
-    for word in ${{words[2,-2]}}; do
+_nekopull_config() {
+    local i word
+    for (( i = 2; i < CURRENT; i++ )); do
+        word=$words[i]
         case $word in
-            run|lookup|list|annotate|forget|daemon|verify|completion) cmd=$word; break ;;
+            --config) print -r -- $words[i+1]; return ;;
+            --config=*) print -r -- ${word#--config=}; return ;;
         esac
     done
-    if [[ -z $cmd ]]; then
-        compadd -- {names} {" ".join(_COMPLETIONS["global"])}
-        return
+}
+
+_nekopull_list() {
+    local config
+    config="$(_nekopull_config)"
+    if [[ -n $config ]]; then
+        nekopull --config $config list "$@" 2>/dev/null
+    else
+        nekopull list "$@" 2>/dev/null
     fi
+}
+
+_nekopull_ids() { _nekopull_list | awk '{print $1}' }
+
+_nekopull_episodes() {
+    local show
+    show="$(_nekopull_show_arg)"
+    [[ -n $show ]] || return 0
+    _nekopull_list --episodes $show
+}
+
+_nekopull_show_arg() {
+    local -a argv
+    argv=(${words[2,CURRENT-1]})
+    local i=1 word
+    while (( i <= $#argv )); do
+        [[ $argv[i] == forget ]] && break
+        (( i++ ))
+    done
+    (( i++ ))
+    while (( i <= $#argv )); do
+        word=$argv[i]
+        case $word in
+            --episode|--show|--episodes|--config) (( i += 2 )) ;;
+            -*) (( i++ )) ;;
+            *) print -r -- $word; return ;;
+        esac
+    done
+}
+
+_nekopull_shows() {
+    local cur=${words[CURRENT]}
+    local -a ids cand
+    local id
+    ids=(${(f)"$(_nekopull_ids)"})
+    (( $#ids )) || return 1
+    if [[ $cur == --show=* ]]; then
+        for id in $ids; do
+            cand+=("--show=$id")
+        done
+        compadd -a cand
+    else
+        compadd -a ids
+    fi
+    return 0
+}
+
+_nekopull() {
+    local cur=${words[CURRENT]} prev=${words[CURRENT-1]} cmd="" word i
+    local -a opts ids
     if [[ $prev == --config ]]; then
         _files
         return
     fi
-    if [[ $cmd == forget && $cur != -* ]] || [[ $prev == --show ]]; then
-        local -a shows
-        local id title
-        while IFS=$'\\t' read -r id title; do
-            [[ -z $id ]] && continue
-            title=${{${{title:-$id}}//:/\\\\:}}
-            shows+=("$id:$title")
-        done < <(nekopull list --ids 2>/dev/null)
-        (( ${{#shows}} )) && _describe 'show' shows
+    if [[ $prev == --show || $cur == --show=* ]]; then
+        _nekopull_shows
         return
     fi
-    if [[ $cmd == completion ]]; then
-        compadd -- bash zsh
+    if [[ $prev == --episodes || $cur == --episodes=* ]]; then
+        _nekopull_shows
+        return
+    fi
+    if [[ $prev == --episode || $cur == --episode=* ]]; then
+        ids=(${(f)"$(_nekopull_episodes)"})
+        if (( $#ids )); then
+            if [[ $cur == --episode=* ]]; then
+                local -a cand
+                local ep
+                for ep in $ids; do
+                    cand+=("--episode=$ep")
+                done
+                compadd -a cand
+            else
+                compadd -a ids
+            fi
+        else
+            _message 'episode, e.g. S03E09'
+        fi
+        return
+    fi
+    if [[ $prev == --interval ]]; then
+        compadd -- 30m 1h 6h 1d
+        return
+    fi
+    if [[ $prev == --limit ]]; then
+        return
+    fi
+    i=2
+    while (( i < CURRENT )); do
+        word=$words[i]
+        case $word in
+            --config) (( i += 2 )) ;;
+            run|lookup|list|annotate|forget|daemon|verify|completion) cmd=$word; break ;;
+            *) (( i++ )) ;;
+        esac
+    done
+    if [[ -z $cmd ]]; then
+        compadd -- @NAMES@ @GLOBALS@
+        return
+    fi
+    if [[ $cur == -* ]]; then
+        case $cmd in
+@ZSH_CASES@
+        esac
+        compadd -- $opts
         return
     fi
     case $cmd in
-{cases}
+        forget)
+            _nekopull_shows ;;
+        completion)
+            [[ $prev == bash || $prev == zsh ]] || compadd -- bash zsh ;;
     esac
-    compadd -a opts
-}}
+}
 
 _nekopull "$@"
 """
+    return template.replace("@NAMES@", _COMPLETION_NAMES).replace("@GLOBALS@", _COMPLETION_GLOBALS).replace(
+        "@ZSH_CASES@", _COMPLETION_ZSH_CASES
+    )
 
 
 def command_completion(config: Config | None, options: argparse.Namespace) -> int:
@@ -1922,7 +2149,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run", help="poll every configured show")
     run.add_argument("--dry-run", action="store_true", help="report without adding anything")
-    run.add_argument("--show", action="append", metavar="NAME", help="only this show (repeatable)")
+    run.add_argument(
+        "--show", action="append", metavar="MEDIA_ID", help="only this show id (repeatable)"
+    )
     run.set_defaults(func=command_run)
 
     lookup = subparsers.add_parser("lookup", help="resolve a title to show ids")
@@ -1932,7 +2161,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     listing = subparsers.add_parser("list", help="print configured shows")
     listing.add_argument(
-        "--ids", action="store_true", help="print media_id<TAB>title rows (for completion)"
+        "--episodes",
+        metavar="MEDIA_ID",
+        help="print recorded episodes of one show as S03E09 lines (for completion)",
     )
     listing.set_defaults(func=command_list)
 

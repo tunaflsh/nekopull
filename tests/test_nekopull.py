@@ -472,6 +472,14 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config.shows[1].begin, (3, 7))
             self.assertEqual(config.defaults.merged(config.shows[0].overrides()).levels, [])
 
+    def test_media_id_with_whitespace_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1\tx"\n'
+            )
+            with self.assertRaises(ConfigError):
+                load_config(path, migrate=False)
+
     def test_name_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nname = "one"\n')
@@ -968,6 +976,35 @@ class CommandsTest(unittest.TestCase):
                 self.assertTrue(state.has_episode("s1", 1, 1))
                 self.assertEqual(state.last_poll("s1"), 1234)
 
+    def test_state_lists_recorded_episodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with nekopull.State(Path(tmp) / "state.db") as state:
+                state.record("s1", make_release(season=1, episode=2))
+                state.record("s1", make_release(season=1, episode=1, infohash="b"))
+                state.record("s1", make_release(season=2, episode=1, infohash="c"))
+                state.record("s1", make_release(season=1, episode=0, infohash="d"))
+                state.record("s2", make_release(season=9, episode=9, infohash="e"))
+                self.assertEqual(state.episodes("s1"), [(1, 1), (1, 2), (2, 1)])
+                self.assertEqual(state.episodes("nope"), [])
+
+    def test_list_episodes_prints_recorded_specs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = "{Path(tmp) / "state.db"}"\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            config = load_config(path, migrate=False)
+            with State(config.state_path) as state:
+                state.record("s1", make_release(season=3, episode=9))
+                state.record("s1", make_release(season=3, episode=7, infohash="b"))
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
+            self.assertEqual(code, 0)
+            self.assertEqual(buffer.getvalue().splitlines(), ["S03E07", "S03E09"])
+
     def test_forget_rejects_a_bad_episode_spec(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._config(tmp)
@@ -1088,23 +1125,37 @@ class CliTest(unittest.TestCase):
     def test_completions_list_titles_for_the_menu(self):
         bash_script = nekopull._bash_completion()
         zsh_script = nekopull._zsh_completion()
-        self.assertIn("list --ids", bash_script)
-        self.assertIn("cut -f1", bash_script)
-        self.assertIn("list --ids", zsh_script)
-        self.assertIn("_describe 'show' shows", zsh_script)
+        self.assertNotIn("list --ids", bash_script)
+        self.assertNotIn("list --ids", zsh_script)
+        self.assertIn("awk '{print $1}'", bash_script)
+        self.assertIn("awk '{print $1}'", zsh_script)
+        self.assertIn('"$prev" == "="', bash_script)  # bash splits --opt=value
+        self.assertIn("--episode=", zsh_script)
+        # ids are data, never shell words: no compgen -W over the id list
+        self.assertNotIn('compgen -W "$(_nekopull_ids)"', bash_script)
+        self.assertIn("_nekopull_lines", bash_script)
+        # an explicit --config is forwarded to the list calls
+        self.assertIn("--config \"$config\" list", bash_script)
+        self.assertIn("--config $config list", zsh_script)
+        self.assertIn("--config) _nekopull_files", bash_script)
+        self.assertIn("prev == --episode", zsh_script)
+        self.assertIn('--episode) [[ "$cmd" == "forget" ]]', bash_script)
 
-    def test_list_ids_prints_a_tab_separated_table(self):
+    def test_list_episodes_never_creates_state(self):
         with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "missing.db"
             path = write_config(
                 tmp,
-                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"  # Canonical One\n\n'
-                '[[show]]\nmedia_id = "s2"\n',
+                'apikey = "k"\n'
+                f'state_path = "{state_path}"\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
             )
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = nekopull.main(["--config", str(path), "list", "--ids"])
+                code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
             self.assertEqual(code, 0)
-            self.assertEqual(buffer.getvalue().splitlines(), ["s1\tCanonical One", "s2\ts2"])
+            self.assertEqual(buffer.getvalue(), "")
+            self.assertFalse(state_path.exists())
 
     def test_parser_wires_commands(self):
         parser = nekopull.build_parser()
