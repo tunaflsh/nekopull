@@ -268,6 +268,43 @@ class FilterTest(unittest.TestCase):
             rank(make_release(codec="h264"), settings),
         )
 
+    def test_audio_requires_every_listed_track(self):
+        single = Defaults(audio=["ja"])
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja"})), single))
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja", "en"})), single))
+        self.assertFalse(passes_filters(make_release(audio_lang=frozenset({"en"})), single))
+        both = Defaults(audio=["ja", "en"])
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja", "en"})), both))
+        self.assertFalse(passes_filters(make_release(audio_lang=frozenset({"ja"})), both))
+
+    def test_a_bare_language_accepts_its_variants(self):
+        self.assertTrue(
+            passes_filters(make_release(audio_lang=frozenset({"zh-hans"})), Defaults(audio=["zh"]))
+        )
+        # enm (English (Weeb)) is its own code, not an English variant
+        self.assertFalse(
+            passes_filters(make_release(sub_lang=frozenset({"enm"})), Defaults(subs=["en"]))
+        )
+
+    def test_subs_accept_official_or_fansub(self):
+        settings = Defaults(subs=["en"])
+        self.assertTrue(passes_filters(make_release(sub_lang=frozenset({"en"})), settings))
+        self.assertTrue(passes_filters(make_release(fsub_lang=frozenset({"en"})), settings))
+        self.assertFalse(
+            passes_filters(
+                make_release(sub_lang=frozenset({"de"}), fsub_lang=frozenset({"de"})), settings
+            )
+        )
+        self.assertFalse(passes_filters(make_release(), settings))
+
+    def test_toggles_must_be_requested_explicitly(self):
+        self.assertFalse(passes_filters(make_release(hardsub=True), Defaults(hardsub=False)))
+        self.assertTrue(passes_filters(make_release(hardsub=False), Defaults(hardsub=False)))
+        self.assertTrue(passes_filters(make_release(hardsub=True), Defaults()))
+        self.assertFalse(passes_filters(make_release(mtl=True), Defaults(mtl=False)))
+        self.assertFalse(passes_filters(make_release(otl=True), Defaults(otl=False)))
+        self.assertTrue(passes_filters(make_release(mtl=True), Defaults(mtl=True)))
+
     def test_group_preference_wins_ties(self):
         settings = Defaults(resolutions=["1080p"], groups=["Erai-raws"])
         wanted = make_release(group="erai-raws")
@@ -520,6 +557,53 @@ class ConfigTest(unittest.TestCase):
             self.assertIn("type=['web_dl']", output)
             self.assertIn("batch=True", output)
             self.assertIn("begin=S01E05", output)
+
+    def test_language_filters_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\naudio = "ja"\nsubs = ["en", "fr-fr"]\n'
+                'hardsub = false\nmtl = false\notl = false\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            config = load_config(path, migrate=False)
+            self.assertEqual(config.defaults.audio, ["ja"])
+            self.assertEqual(config.defaults.subs, ["en", "fr-fr"])
+            self.assertFalse(config.defaults.hardsub)
+            self.assertFalse(config.defaults.mtl)
+            self.assertFalse(config.defaults.otl)
+
+    def test_unknown_language_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp, 'apikey = "k"\n\n[defaults]\nsubs = ["english"]\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            with self.assertRaises(ConfigError) as caught:
+                load_config(path, migrate=False)
+            self.assertIn("english", str(caught.exception))
+
+    def test_toggle_must_be_a_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp, 'apikey = "k"\n\n[defaults]\nhardsub = "no"\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            with self.assertRaises(ConfigError):
+                load_config(path, migrate=False)
+
+    def test_show_overrides_languages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\naudio = ["ja"]\nsubs = ["en"]\n\n'
+                '[[show]]\nmedia_id = "s1"\naudio = ["en"]\nsubs = ["de"]\nhardsub = true\n',
+            )
+            config = load_config(path, migrate=False)
+            merged = config.defaults.merged(config.shows[0].overrides())
+            self.assertEqual(merged.audio, ["en"])
+            self.assertEqual(merged.subs, ["de"])
+            self.assertTrue(merged.hardsub)
 
     def test_unknown_video_type_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

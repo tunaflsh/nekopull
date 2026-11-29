@@ -91,6 +91,11 @@ Any key here can also be set on a single `[[show]]` to override it.
 | `groups` | `[]` | release groups to prefer (a preference, not a filter) |
 | `batch` | `false` | accept season batches, tracked per season |
 | `private_magnet` | `true` | hand over your private magnet (carries your passkey) |
+| `audio` | `[]` | audio languages that must all be present, e.g. `["ja"]` |
+| `subs` | `[]` | subtitle languages, official or fansub, matching at least one |
+| `hardsub` | any | `true`/`false` to require the flag; unset accepts both |
+| `mtl` | any | same for machine-translated subtitles |
+| `otl` | any | same for "original translation" subtitles |
 
 One release is taken per episode. When several match, the order of preference is
 `groups`, then `resolutions`, then the highest accepted sub level, then `type`,
@@ -117,6 +122,19 @@ untagged release is skipped when the list is set.
 `web_dl`, `web_encode`, `web_mini`, `bd_disc`, `bd_mini`, `bd_encode`,
 `bd_remux`, `dvd_disc`, `dvd_raw`, `dvd_encode`, `tv_raw`, `tv_encode`, `vhs`,
 `laserdisc`, `hybrid`, `other`.
+
+**`audio` and `subs`** use nekoBT's language codes (`ja`, `en`, `fr-fr`,
+`zh-hans`, `es-419`, …) and are matched from the release's own language fields.
+`audio` requires *every* listed track — `["ja"]` accepts a dual-audio `ja,en`
+release, but not an English-only dub. `subs` requires *any* listed language in
+either the official or the fansub subtitle list, so a release whose English
+subtitles came from a fansub still matches. A bare code also accepts its
+regional variants (`zh` matches `zh-hans`), but `enm` (English (Weeb)) is its
+own code. An unknown language is a config error, and a release without the
+matching fields is skipped while the filter is set.
+
+`hardsub`, `mtl` and `otl` are on/off flags taken from the same fields: leave
+them unset to accept either value, or set `false` to reject those releases.
 
 `levels`, `codec` and `type` are also sent to nekoBT, so each page holds
 matching releases instead of whatever was uploaded last. A `codec` or `type`

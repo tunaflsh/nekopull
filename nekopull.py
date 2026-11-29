@@ -83,6 +83,12 @@ class Release:
     batch: bool = False
     aired: bool = True
     uploaded_at: int = 0
+    audio_lang: frozenset[str] = frozenset()
+    sub_lang: frozenset[str] = frozenset()
+    fsub_lang: frozenset[str] = frozenset()
+    hardsub: bool = False
+    mtl: bool = False
+    otl: bool = False
 
     @property
     def episode_key(self) -> tuple[int, int]:
@@ -235,6 +241,11 @@ def release_from_item(
 
     uploaded_at = int(item.get("uploaded_at") or 0)
 
+    def languages(field: str) -> frozenset[str]:
+        return frozenset(
+            code.strip() for code in str(item.get(field) or "").split(",") if code.strip()
+        )
+
     now = datetime.now(timezone.utc)
     by_pair = {
         (int(entry.get("season") or 0), int(entry.get("episode") or 0)): entry
@@ -297,6 +308,12 @@ def release_from_item(
         batch=bool(item.get("batch")),
         aired=aired,
         uploaded_at=uploaded_at,
+        audio_lang=languages("audio_lang"),
+        sub_lang=languages("sub_lang"),
+        fsub_lang=languages("fsub_lang"),
+        hardsub=bool(item.get("hardsub")),
+        mtl=bool(item.get("mtl")),
+        otl=bool(item.get("otl")),
     )
 
 
@@ -588,6 +605,11 @@ class Defaults:
     allow_batch: bool = False
     private_magnet: bool = True
     groups: list[str] = field(default_factory=list)
+    audio: list[str] = field(default_factory=list)
+    subs: list[str] = field(default_factory=list)
+    hardsub: bool | None = None
+    mtl: bool | None = None
+    otl: bool | None = None
 
     def merged(self, overrides: dict) -> Defaults:
         data = {
@@ -598,6 +620,11 @@ class Defaults:
             "allow_batch": self.allow_batch,
             "private_magnet": self.private_magnet,
             "groups": list(self.groups),
+            "audio": list(self.audio),
+            "subs": list(self.subs),
+            "hardsub": self.hardsub,
+            "mtl": self.mtl,
+            "otl": self.otl,
         }
         for key, value in overrides.items():
             if value is not None:
@@ -615,6 +642,11 @@ class Show:
     groups: list[str] | None = None
     allow_batch: bool | None = None
     private_magnet: bool | None = None
+    audio: list[str] | None = None
+    subs: list[str] | None = None
+    hardsub: bool | None = None
+    mtl: bool | None = None
+    otl: bool | None = None
     begin: tuple[int, int] | None = None
 
     def overrides(self) -> dict:
@@ -626,6 +658,11 @@ class Show:
             "allow_batch": self.allow_batch,
             "private_magnet": self.private_magnet,
             "groups": None if self.groups is None else list(self.groups),
+            "audio": None if self.audio is None else list(self.audio),
+            "subs": None if self.subs is None else list(self.subs),
+            "hardsub": self.hardsub,
+            "mtl": self.mtl,
+            "otl": self.otl,
         }
 
 
@@ -670,6 +707,11 @@ _SHOW_KEYS = {
     "groups",
     "batch",
     "private_magnet",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
 }
 _DEFAULT_KEYS = {
     "levels",
@@ -679,12 +721,38 @@ _DEFAULT_KEYS = {
     "batch",
     "private_magnet",
     "groups",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
 }
+
+_TOGGLE_KEYS = {"hardsub", "mtl", "otl"}
 
 # config-facing key -> Defaults attribute
 _DEFAULTS_ALIASES = {"type": "video_types", "batch": "allow_batch"}
 _CLIENT_KEYS = {"type", "url", "username", "password", "download_dir"}
 _CODECS = set(_CODEC_IDS)
+
+# nekoBT's own language list, taken from the site's frontend bundle. Regional
+# variants are separate codes; a bare code matches its variants ("fr" accepts
+# "fr-fr"), but "en" does not accept "enm" (English (Weeb)).
+_LANGUAGES = frozenset(
+    """ja en enm af sq ar eu bn bs bg my yue ca kw hr cs da nl eo et fi fil gd gl
+    ka de el gu he hi hu is id ga it jv kn kk ko la lv lt mk ms ml mt zh mr mn
+    ne no fa pl pa ro ru sr si sk sl sv ta te th tr uk ur vi zxx zh-hans
+    zh-hant fr-fr fr-ca pt-pt pt-br es-es es-419""".split()
+)
+
+
+def _language_matches(have, want: str) -> bool:
+    """Whether a configured code is present; a bare code accepts its variants."""
+    if not have:
+        return False
+    if want in have:
+        return True
+    return "-" not in want and any(code.startswith(want + "-") for code in have)
 
 
 def _as_list(value) -> list:
@@ -724,6 +792,27 @@ def _video_type_list(path: Path, where: str, value) -> list[str] | None:
             f" (known: {', '.join(sorted(_VIDEO_TYPES))})"
         )
     return [by_slug[item] for item in requested]
+
+
+def _language_list(path: Path, where: str, value, key: str) -> list[str] | None:
+    if value is None:
+        return None
+    languages = [str(item).strip().lower() for item in _as_list(value)]
+    unknown = [code for code in languages if code not in _LANGUAGES]
+    if unknown:
+        raise ConfigError(
+            f"{path}: {where} `{key}` has unknown language(s): {', '.join(unknown)}"
+            f" (known: {', '.join(sorted(_LANGUAGES))})"
+        )
+    return languages
+
+
+def _toggle(path: Path, where: str, key: str, value) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ConfigError(f"{path}: {where} `{key}` must be true or false")
+    return value
 
 
 def _codec_list(path: Path, where: str, value) -> list[str] | None:
@@ -802,6 +891,12 @@ def load_config(
             if not isinstance(value, bool):
                 raise ConfigError(f"{path}: [defaults] `private_magnet` must be true or false")
             defaults.private_magnet = value
+        elif key == "audio":
+            defaults.audio = _language_list(path, "[defaults]", value, "audio") or []
+        elif key == "subs":
+            defaults.subs = _language_list(path, "[defaults]", value, "subs") or []
+        elif key in _TOGGLE_KEYS:
+            setattr(defaults, key, _toggle(path, "[defaults]", key, value))
         else:
             setattr(defaults, key, value)
 
@@ -815,7 +910,7 @@ def load_config(
         media_id = entry.get("media_id")
         if not media_id:
             raise ConfigError(f"{path}: show #{index} is missing `media_id`")
-        for boolean_key in ("batch", "private_magnet"):
+        for boolean_key in ("batch", "private_magnet", *_TOGGLE_KEYS):
             if boolean_key in entry and not isinstance(entry[boolean_key], bool):
                 raise ConfigError(
                     f"{path}: show #{index}: `{boolean_key}` must be true or false"
@@ -830,6 +925,11 @@ def load_config(
                 groups=entry.get("groups"),
                 allow_batch=entry.get("batch"),
                 private_magnet=entry.get("private_magnet"),
+                audio=_language_list(path, f"show #{index}", entry.get("audio"), "audio"),
+                subs=_language_list(path, f"show #{index}", entry.get("subs"), "subs"),
+                hardsub=entry.get("hardsub"),
+                mtl=entry.get("mtl"),
+                otl=entry.get("otl"),
                 begin=_begin_value(path, f"show #{index}", entry.get("begin")),
             )
         )
@@ -1245,6 +1345,20 @@ def passes_filters(
         return False
     if settings.video_types and release.video_type not in settings.video_types:
         return False
+    if settings.audio and not all(
+        _language_matches(release.audio_lang, want) for want in settings.audio
+    ):
+        return False
+    if settings.subs and not any(
+        _language_matches(release.sub_lang, want)
+        or _language_matches(release.fsub_lang, want)
+        for want in settings.subs
+    ):
+        return False
+    for toggle in ("hardsub", "mtl", "otl"):
+        wanted = getattr(settings, toggle)
+        if wanted is not None and getattr(release, toggle) != wanted:
+            return False
     return True
 
 
