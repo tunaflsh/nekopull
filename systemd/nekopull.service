@@ -1,8 +1,8 @@
 [Unit]
 Description=nekopull - poll nekoBT for new episodes
 Documentation=https://github.com/tunaflsh/nekopull
-After=network-online.target
-Wants=network-online.target
+PartOf=graphical-session.target
+After=graphical-session.target
 
 [Service]
 Type=simple
@@ -11,4 +11,4 @@ Restart=always
 RestartSec=30
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
