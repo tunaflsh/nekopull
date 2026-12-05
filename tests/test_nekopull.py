@@ -486,13 +486,17 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(path, migrate=False)
 
-    def test_annotations_are_read_back(self):
+    def test_config_comments_are_never_parsed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
                 tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"  # Canonical One\n'
             )
             config = load_config(path, migrate=False)
-            self.assertEqual(config.annotations, {"s1": "Canonical One"})
+            self.assertFalse(hasattr(config, "annotations"))
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                self.assertEqual(nekopull.main(["--config", str(path), "list"]), 0)
+            self.assertNotIn("Canonical One", buffer.getvalue())
 
     def test_list_falls_back_to_the_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -562,7 +566,8 @@ class ConfigTest(unittest.TestCase):
             with contextlib.redirect_stdout(buffer):
                 nekopull.command_list(load_config(path, migrate=False))
             output = buffer.getvalue()
-            self.assertIn("Canonical One", output)
+            self.assertNotIn("Canonical One", output)
+            self.assertIn("s1", output)
             self.assertIn("type=['web_dl']", output)
             self.assertIn("batch=True", output)
             self.assertIn("begin=S01E05", output)
@@ -998,7 +1003,7 @@ class CommandsTest(unittest.TestCase):
             with nekopull.State(path) as state:
                 self.assertEqual(state.media_titles(), {"s1": "Renamed", "s2": "Second"})
 
-    def test_list_titles_prints_state_titles(self):
+    def test_list_prints_state_titles(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
                 tmp,
@@ -1011,12 +1016,12 @@ class CommandsTest(unittest.TestCase):
                 state.record_media("s1", "State Title")
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = nekopull.main(["--config", str(path), "list", "--titles"])
+                code = nekopull.main(["--config", str(path), "list"])
             self.assertEqual(code, 0)
             self.assertEqual(buffer.getvalue().splitlines(), ["s1\tState Title"])
             self.assertNotIn("Annotation Title", buffer.getvalue())
 
-    def test_list_titles_never_creates_state(self):
+    def test_list_never_creates_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "missing.db"
             path = write_config(
@@ -1027,9 +1032,9 @@ class CommandsTest(unittest.TestCase):
             )
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = nekopull.main(["--config", str(path), "list", "--titles"])
+                code = nekopull.main(["--config", str(path), "list"])
             self.assertEqual(code, 0)
-            self.assertEqual(buffer.getvalue(), "")
+            self.assertEqual(buffer.getvalue().splitlines(), ["s1\ts1"])
             self.assertFalse(state_path.exists())
 
     def test_list_episodes_prints_recorded_specs(self):
@@ -1195,8 +1200,8 @@ class CliTest(unittest.TestCase):
         zsh_script = nekopull._zsh_completion()
         self.assertNotIn("list --ids", bash_script)
         self.assertNotIn("list --ids", zsh_script)
-        self.assertIn("awk '{print $1}'", bash_script)
-        self.assertIn("awk '{print $1}'", zsh_script)
+        self.assertIn("cut -f1", bash_script)
+        self.assertIn("cut -f1", zsh_script)
         self.assertIn('"$prev" == "="', bash_script)  # bash splits --opt=value
         self.assertIn("--episode=", zsh_script)
         # ids are data, never shell words: no compgen -W over the id list
@@ -1208,7 +1213,8 @@ class CliTest(unittest.TestCase):
         self.assertIn("--config) _nekopull_files", bash_script)
         self.assertIn("prev == --episode", zsh_script)
         self.assertIn('--episode) [[ "$cmd" == "forget" ]]', bash_script)
-        self.assertIn("list --titles", zsh_script)
+        self.assertNotIn("--titles", zsh_script)
+        self.assertNotIn("--titles", bash_script)
         self.assertIn("_describe 'show' shows", zsh_script)
         self.assertIn(r"title=${title//\\/\\\\}", zsh_script)
         self.assertIn(r"title=${title//:/\\:}", zsh_script)
@@ -1401,7 +1407,6 @@ class CliTest(unittest.TestCase):
             read.assert_not_called()
             self.assertEqual(config.apikey, "")
             self.assertIn("not read", config.apikey_source)
-            self.assertEqual(config.annotations, {"s1": "One"})
 
     def test_list_never_asks_for_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1411,7 +1416,8 @@ class CliTest(unittest.TestCase):
                     contextlib.redirect_stdout(buffer):
                 code = nekopull.main(["--config", str(path), "list"])
             self.assertEqual(code, 0)
-            self.assertIn("One", buffer.getvalue())
+            self.assertIn("s1", buffer.getvalue())
+            self.assertNotIn("One", buffer.getvalue())
 
     def test_annotate_never_asks_for_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:

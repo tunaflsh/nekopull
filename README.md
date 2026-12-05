@@ -196,7 +196,7 @@ back in the file and it will be stored again.
 | `nekopull run --dry-run` | report only, add nothing |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
 | `nekopull lookup TEXT` | find show ids |
-| `nekopull list` | show configuration and overrides; `--episodes MEDIA_ID` and `--titles` feed completion from the state |
+| `nekopull list` | show configuration and overrides (`media_id<TAB>title<TAB>overrides`); `--episodes MEDIA_ID` feeds completion |
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
 | `nekopull forget MEDIA_ID [--episode S03E09]` | drop recorded state so the next poll offers an episode again |
 | `nekopull verify` | check the API key, nekoBT and the client |
@@ -224,9 +224,9 @@ Subcommands and their options complete, `--config` completes file paths,
 `completion` offers `bash`/`zsh`, and `forget`/`--show` offer the configured
 media ids (read from the first column of `nekopull list`). In zsh each id is
 shown as `s1381 -- DAN DA DAN` through `_describe`, using the title nekoBT
-reports (read from the state via `nekopull list --titles`, filled on every poll)
-— never the config annotations, which stay a config-reading convenience; a show
-that has not been polled yet shows only its id. `--episode` completes the episodes recorded for the show named earlier on
+reports — the second field of `nekopull list`, filled from the state on every
+poll. Config comments are never parsed by anything except `annotate`, which
+owns them; a show that has not been polled yet shows only its id. `--episode` completes the episodes recorded for the show named earlier on
 the line (`nekopull list --episodes`), in both forms `--episode S03E09` and
 `--episode=S03E09`; `list --episodes` completes media ids and `--interval`
 offers `30m`/`1h`/`6h`/`1d`. An explicit `--config PATH` before the
@@ -235,8 +235,8 @@ write to the state file — completion only reads it.
 
 The scripts and the binary must come from the same build. Regenerate them after
 upgrading (`nekopull completion bash|zsh` again): the option table and the
-`list`/`list --episodes`/`list --titles` output is versioned with it, and
-completion runs whatever `nekopull` is on `PATH`.
+`list`/`list --episodes` output is versioned with it, and completion runs
+whatever `nekopull` is on `PATH`.
 
 Exit status: `0` success, `1` a show or the client failed, `2` configuration
 problem.

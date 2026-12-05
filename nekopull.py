@@ -692,7 +692,6 @@ class Config:
     shows: list[Show]
     client: ClientConfig = field(default_factory=ClientConfig)
     state_path: Path = STATE_PATH
-    annotations: dict[str, str] = field(default_factory=dict)
     interval: str = "1d"
 
 
@@ -995,21 +994,8 @@ def load_config(
         shows,
         client,
         state_path,
-        _annotations(path),
         interval,
     )
-
-
-def _annotations(path: Path) -> dict[str, str]:
-    """Titles annotate wrote beside media ids, so list does not need the API."""
-    try:
-        text = path.read_text()
-    except OSError:
-        return {}
-    found: dict[str, str] = {}
-    for match in re.finditer(r'^\s*media_id\s*=\s*"([^"]+)"\s*#\s*(.+?)\s*$', text, re.M):
-        found[match.group(1)] = match.group(2)
-    return found
 
 
 def _credential(
@@ -1683,18 +1669,16 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
             except sqlite3.Error as exc:
                 LOG.debug("cannot read %s: %s", config.state_path, exc)
         return 0
-    if getattr(options, "titles", False):
-        # Titles come from the polls, never from the config annotations.
-        if config.state_path.exists():
-            try:
-                with State(config.state_path, readonly=True) as state:
-                    for media_id, title in sorted(state.media_titles().items()):
-                        print(f"{media_id}\t{title}")
-            except sqlite3.Error as exc:
-                LOG.debug("cannot read %s: %s", config.state_path, exc)
-        return 0
+    # Titles come from the polls, never from config comments.
+    titles: dict[str, str] = {}
+    if config.state_path.exists():
+        try:
+            with State(config.state_path, readonly=True) as state:
+                titles = state.media_titles()
+        except sqlite3.Error as exc:
+            LOG.debug("cannot read %s: %s", config.state_path, exc)
     for show in config.shows:
-        display_name = config.annotations.get(show.media_id) or show.media_id
+        display_name = titles.get(show.media_id) or show.media_id
         display = {"video_types": "type", "allow_batch": "batch"}
         overrides = {
             display.get(key, key): value
@@ -1704,7 +1688,7 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
         if show.begin is not None:
             overrides["begin"] = show.begin
         extra = " ".join(f"{key}={_format_value(value)}" for key, value in overrides.items())
-        print(f"{show.media_id:>10}  {display_name}" + (f"  ({extra})" if extra else ""))
+        print(f"{show.media_id}\t{display_name}" + (f"\t{extra}" if extra else ""))
     return 0
 
 
@@ -1768,6 +1752,8 @@ def command_annotate(config: Config, options: argparse.Namespace) -> int:
         if not match:
             out.append(line)
             continue
+        # annotate owns these comments, so it may drop an older annotation
+        # style here to avoid duplicating it next to the trailing one.
         while out and out[-1].lstrip().startswith("# nekoBT title:"):
             out.pop()
         media_id = match.group("id")
@@ -1847,7 +1833,7 @@ _COMPLETIONS = {
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit"],
-        "list": ["--episodes", "--titles"],
+        "list": ["--episodes"],
         "annotate": ["--dry-run"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
@@ -1895,7 +1881,7 @@ _nekopull_list() {
 }
 
 _nekopull_ids() {
-    _nekopull_list | awk '{print $1}'
+    _nekopull_list | cut -f1
 }
 
 _nekopull_episodes() {
@@ -2042,7 +2028,7 @@ _nekopull_list() {
     fi
 }
 
-_nekopull_ids() { _nekopull_list | awk '{print $1}' }
+_nekopull_ids() { _nekopull_list | cut -f1 }
 
 _nekopull_episodes() {
     local show
@@ -2077,7 +2063,7 @@ _nekopull_shows() {
     local id title
     while IFS=$'\t' read -r id title; do
         [[ -n $id ]] && titles[$id]=$title
-    done < <(_nekopull_list --titles)
+    done < <(_nekopull_list)
     ids=(${(f)"$(_nekopull_ids)"})
     (( $#ids )) || return 1
     if [[ $cur == --show=* ]]; then
@@ -2206,11 +2192,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--episodes",
         metavar="MEDIA_ID",
         help="print recorded episodes of one show as S03E09 lines (for completion)",
-    )
-    listing.add_argument(
-        "--titles",
-        action="store_true",
-        help="print media_id<TAB>title from the state, not from annotations",
     )
     listing.set_defaults(func=command_list)
 
