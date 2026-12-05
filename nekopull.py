@@ -1197,7 +1197,7 @@ class State:
         self._connection.commit()
 
     def forget(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
-        """Drop recorded grabs for a show, or for one episode of it."""
+        """Drop recorded releases for a show, or for one episode of it."""
         if episode is None:
             cursor = self._connection.execute(
                 "DELETE FROM grabbed WHERE media_id = ?", (media_id,)
@@ -1216,7 +1216,7 @@ class State:
         self._connection.commit()
 
     def record_media(self, media_id: str, title: str) -> None:
-        """Remember the title nekoBT uses, for completion and later display."""
+        """Remember the title nekoBT uses for a show."""
         self._connection.execute(
             "INSERT OR REPLACE INTO media (media_id, title, updated_at) VALUES (?, ?, ?)",
             (media_id, title, datetime.now(timezone.utc).isoformat(timespec="seconds")),
@@ -1727,9 +1727,9 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
                 removed = state.forget(media_id)
                 state.reset_poll(media_id)
             if removed:
-                print(f"{verb} {media_id}{note}: {removed} episode(s) and the poll marker")
+                print(f"{verb} {media_id}{note}: {removed} episode(s); last-poll time cleared")
             else:
-                print(f"{verb} {media_id}{note}: nothing recorded, poll marker cleared")
+                print(f"{verb} {media_id}{note}: nothing recorded; last-poll time cleared")
     print("the torrents themselves are untouched; the next poll re-offers them")
     return 0
 
@@ -2184,14 +2184,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     lookup = subparsers.add_parser("lookup", help="resolve a title to show ids")
     lookup.add_argument("query")
-    lookup.add_argument("--limit", type=int, default=5)
+    lookup.add_argument(
+        "--limit", type=int, default=5, help="maximum results (default 5)"
+    )
     lookup.set_defaults(func=lambda config, options: command_lookup(options))
 
     listing = subparsers.add_parser("list", help="print configured shows")
     listing.add_argument(
         "--episodes",
         metavar="MEDIA_ID",
-        help="print recorded episodes of one show as S03E09 lines (for completion)",
+        help="print the recorded episodes of one show as S03E09 lines",
     )
     listing.set_defaults(func=command_list)
 
@@ -2202,7 +2204,7 @@ def build_parser() -> argparse.ArgumentParser:
     annotate.set_defaults(func=command_annotate)
 
     forget = subparsers.add_parser(
-        "forget", help="drop recorded grabs so the next poll offers them again"
+        "forget", help="drop the record of which releases were added, so the next poll offers them again"
     )
     forget.add_argument("shows", nargs="+", metavar="MEDIA_ID", help="show ids to forget")
     forget.add_argument(

@@ -1,10 +1,10 @@
 # Copy to ~/.config/nekopull/config.toml
 
 # API key. Optional: without it nekoBT searches run anonymously, with lower
-# rate limits and public magnets only. On the first `run` or `verify`, nekopull
-# moves it into libsecret when secret-tool is available, leaving
-# `apikey = "libsecret"` behind.
-apikey = "YOUR-API-KEY"
+# rate limits and public magnets only. Uncomment and fill in if you have one.
+# On the first `run` or `verify`, nekopull moves it into libsecret when
+# secret-tool is available, leaving `apikey = "libsecret"` behind.
+# apikey = "..."
 interval = "1d"          # time between daemon polls, e.g. 30m, 6h, 1d
 
 # Sub levels to accept: 0 official, 1 lightly edited official, 2 small fansubs,
@@ -26,7 +26,7 @@ groups = ["erai-raws"]   # preference only, never a filter
 [client]
 type = "transmission"
 url = "http://127.0.0.1:9091/transmission/rpc"
-download_dir = "/data/torrents/anime"
+# download_dir = "/path/to/your/torrents"   # optional
 # HTTP auth, if your client needs it. Written here in plain text it is moved to
 # libsecret on the next `run`/`verify` and replaced with "libsecret".
 username = ""

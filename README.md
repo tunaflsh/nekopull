@@ -12,6 +12,7 @@ Python 3.11+
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install .
+source .venv/bin/activate    # or use .venv/bin/nekopull
 ```
 
 ## Set up
@@ -23,11 +24,11 @@ python3 -m venv .venv && .venv/bin/pip install .
    #     s1539  2025  Dusk Beyond the End of the World
    ```
 
-2. Create `~/.config/nekopull/config.toml` (start from
-   `/usr/share/doc/nekopull/config.example.toml`):
+2. Copy `config.example.toml` from the checkout to
+   `~/.config/nekopull/config.toml`, or write:
 
    ```toml
-   apikey = "YOUR-API-KEY"   # optional, see below
+   # apikey = "..."   # optional, see "Where credentials live"
 
    [client]
    type = "transmission"
@@ -42,11 +43,19 @@ python3 -m venv .venv && .venv/bin/pip install .
    ```sh
    nekopull verify
    nekopull run --dry-run
+   ```
+
+   A packaged build installs the unit. From a source install, copy
+   `systemd/nekopull.service` to `~/.config/systemd/user/`, set its
+   `ExecStart` to the installed `nekopull`, then enable it:
+
+   ```sh
+   systemctl --user daemon-reload
    systemctl --user enable --now nekopull.service
    ```
 
    `nekopull.service` runs `nekopull daemon` under `graphical-session.target`
-   so keyring prompts have a display; on a headless machine, enable it with
+   so a keyring prompt can appear; on a headless machine, enable it with
    `systemctl --user add-wants default.target nekopull.service`. It resolves
    the API key and client credentials once at start-up and keeps them in
    memory, then polls every `interval` (default `1d`).
@@ -66,7 +75,7 @@ Everything except `[[show]]` is optional.
 | key | default | meaning |
 | --- | --- | --- |
 | `apikey` | — | optional nekoBT API key; without it searches run anonymously and magnets are public. Moved to libsecret automatically when available |
-| `state_path` | `~/.local/state/nekopull/state.db` | where grabbed episodes are recorded |
+| `state_path` | `~/.local/state/nekopull/state.db` | where added releases are recorded |
 | `interval` | `1d` | time between daemon polls, e.g. `30m`, `6h`, `1d` |
 
 ### `[[show]]`
@@ -138,24 +147,20 @@ matching fields is skipped while the filter is set.
 `hardsub`, `mtl` and `otl` are on/off flags taken from the same fields: leave
 them unset to accept either value, or set `false` to reject those releases.
 
-`levels`, `codec` and `type` are also sent to nekoBT, so each page holds
-matching releases instead of whatever was uploaded last. A `codec` or `type`
-list containing a value the API does not know stays a local filter.
+`levels`, `codec` and `type` are passed to nekoBT's search API, so each page
+holds only matching releases.
 
-Releases are read newest-first, 100 at a time. A poll walks back only until it
-reaches uploads from before the previous poll — normally just the first page —
-while a show that has never been polled is read back to its first release.
-Because the marker is upload time and not episode numbers, a reupload of an old
-episode is still seen, and nothing is skipped just because that season was
-already watched. The marker only moves for a poll that handed every episode to
-the client, so a failed add is retried rather than forgotten.
+Releases are read newest-first, 100 at a time. The first poll for a show reads
+back to its first release; later polls read only back to the previous poll, so a
+normal poll costs one page. Paging follows upload time, which means a reupload
+of an old episode is seen, and an add that fails is retried on the next poll.
 
 ### `[client]`
 
 | key | meaning |
 | --- | --- |
 | `type` | client backend; currently `transmission` |
-| `url` | RPC endpoint |
+| `url` | client RPC endpoint; in Transmission, enable *Preferences → Remote* first |
 | `username`, `password` | optional HTTP auth |
 | `download_dir` | optional download location passed to the client |
 
@@ -180,9 +185,9 @@ Entries are stored as `service nekopull username <name>`, where `<name>` is
 read back at start-up, so `config.toml` holds no secrets. Without libsecret the
 values stay in the file and are used as is; `--dry-run` never rewrites anything.
 
-Only commands that need the secrets read them: `run` (not a dry run),
+Only the commands that need the secrets read them: `run` (not a dry run),
 `verify` and `daemon`. `list`, `annotate` and `--dry-run` work with a locked
-keyring, because nekoBT's public endpoints need no key.
+keyring.
 
 If the keyring is reset, nekopull names the missing entry — put a real value
 back in the file and it will be stored again.
@@ -195,8 +200,9 @@ back in the file and it will be stored again.
 | `nekopull daemon` | poll continuously and watch the config (used by the service) |
 | `nekopull run --dry-run` | report only, add nothing |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
-| `nekopull lookup TEXT` | find show ids |
-| `nekopull list` | show configuration and overrides (`media_id<TAB>title<TAB>overrides`); `--episodes MEDIA_ID` feeds completion |
+| `nekopull lookup TEXT` | find show ids (`--limit N`, default 5) |
+| `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
+| `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
 | `nekopull forget MEDIA_ID [--episode S03E09]` | drop recorded state so the next poll offers an episode again |
 | `nekopull verify` | check the API key, nekoBT and the client |
@@ -204,8 +210,8 @@ back in the file and it will be stored again.
 
 `forget` only touches nekopull's own state. The torrent stays in the client, so
 a forgotten episode comes back as `torrent-duplicate` unless you remove it
-there too; forgetting a whole show also clears its poll marker, so the next run
-reads that show's catalogue from the start.
+there too. It always clears the show's last-poll time, so the next run reads the whole
+catalogue again; `--episode` only narrows which episode records are removed.
 
 ### Shell completion
 
@@ -221,25 +227,19 @@ echo 'fpath+=(~/.zfunc)' >> ~/.zshrc
 ```
 
 Subcommands and their options complete, `--config` completes file paths,
-`completion` offers `bash`/`zsh`, and `forget`/`--show` offer the configured
-media ids (read from the first column of `nekopull list`). In zsh each id is
-shown as `s1381 -- DAN DA DAN` through `_describe`, using the title nekoBT
-reports — the second field of `nekopull list`, filled from the state on every
-poll. Config comments are never parsed by anything except `annotate`, which
-owns them; a show that has not been polled yet shows only its id. `--episode` completes the episodes recorded for the show named earlier on
-the line (`nekopull list --episodes`), in both forms `--episode S03E09` and
-`--episode=S03E09`; `list --episodes` completes media ids and `--interval`
-offers `30m`/`1h`/`6h`/`1d`. An explicit `--config PATH` before the
-subcommand is honoured for the id and episode lookups, and the queries never
-write to the state file — completion only reads it.
+`completion` offers `bash`/`zsh`, and `forget`/`--show` complete the configured
+media ids. `--episode` completes the episodes already recorded for the show
+named earlier on the line, in both `--episode S03E09` and `--episode=S03E09`
+forms; `daemon --interval` offers `30m`/`1h`/`6h`/`1d`. In zsh each id is shown
+with the title nekoBT reports; a show that has not been polled yet appears as
+its id alone.
 
-The scripts and the binary must come from the same build. Regenerate them after
-upgrading (`nekopull completion bash|zsh` again): the option table and the
-`list`/`list --episodes` output is versioned with it, and completion runs
-whatever `nekopull` is on `PATH`.
+The generated script bakes in the command and option tables, so regenerate it
+after upgrading; it asks the installed `nekopull` for show ids and episodes each
+time.
 
-Exit status: `0` success, `1` a show or the client failed, `2` configuration
-problem.
+Exit status: `0` success, `1` a lookup found nothing or a show/client operation
+failed, `2` configuration problem.
 
 ## Tests
 
