@@ -13,7 +13,7 @@ DefaultDirName={autopf}\nekopull
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
@@ -70,7 +70,11 @@ begin
 
   Current := '';
   if not RegQueryStringValue(RootKey, Subkey, 'Path', Current) then
+  begin
+    if RegValueExists(RootKey, Subkey, 'Path') then
+      exit;
     Current := '';
+  end;
 
   NormalizedTarget := NormalizePathEntry(TargetDir);
   Updated := '';
@@ -106,7 +110,10 @@ begin
       Updated := Segment;
   end;
 
-  if Add and (not Found) then
+  if ((not Add) and (not Found)) or (Add and Found) then
+    exit;
+
+  if Add then
   begin
     if Updated <> '' then
       Updated := Updated + ';' + NormalizedTarget

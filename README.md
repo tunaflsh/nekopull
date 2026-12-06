@@ -74,13 +74,9 @@ GitHub Releases (no Python required; installs `nekopull.exe` and
    A one-off poll is just `nekopull run`.
 
    On Windows, the installer can register `nekopullw.exe daemon` to start at
-   logon automatically (no admin required). When installed via `pip`, launch
-   `pythonw -m nekopull daemon` at logon (for example via `shell:startup`, or an
-   elevated `schtasks` command):
-
-   ```powershell
-   schtasks /Create /TN nekopull /SC ONLOGON /TR "pythonw -m nekopull daemon" /F
-   ```
+   logon automatically (no admin required). When installed via `pip`, place a
+   shortcut to `pythonw.exe -m nekopull daemon` (from your environment's
+   `Scripts` folder if using a venv) in `shell:startup`.
 
    When running without a console (`nekopullw.exe` or `pythonw`), logs go
    automatically to `%LOCALAPPDATA%\nekopull\nekopull.log` (rotated at 1 MB,

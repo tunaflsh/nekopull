@@ -6,16 +6,19 @@ from __future__ import annotations
 import contextlib
 import argparse
 import ctypes
+import http.client
 import http.server
 import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -593,8 +596,8 @@ class ConfigTest(unittest.TestCase):
         settings = Defaults()
         self.assertFalse(passes_filters(make_release(absolute=54), settings, 55))
         self.assertTrue(passes_filters(make_release(absolute=55), settings, 55))
-        # an unmapped release has no absolute number, so it is not filtered out
-        self.assertTrue(passes_filters(make_release(absolute=None), settings, 55))
+        # releases without an absolute episode number must not bypass an integer begin
+        self.assertFalse(passes_filters(make_release(absolute=None), settings, 55))
 
     def test_invalid_begin_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1671,8 +1674,10 @@ class CliTest(unittest.TestCase):
             tmp_path = Path(tmp)
             ps1_path = tmp_path / "nekopull.ps1"
             ps1_path.write_text(script, encoding="utf-8")
+            cfg_dir = tmp_path / "dir with space"
+            cfg_dir.mkdir()
             cfg_path = write_config(
-                tmp,
+                cfg_dir,
                 'apikey = "k"\n'
                 f'state_path = {json.dumps(str(tmp_path / "state.db"))}\n\n'
                 '[[show]]\nmedia_id = "s1"\n',
@@ -1687,7 +1692,7 @@ class CliTest(unittest.TestCase):
             if sys.platform == "win32":
                 shim = shim_dir / "nekopull.cmd"
                 shim.write_text(
-                    f'@echo off\r\n"{sys.executable}" "{Path(repo_root) / "nekopull.py"}" %*\r\n',
+                    f'@echo off\n"{sys.executable}" "{Path(repo_root) / "nekopull.py"}" %*\n',
                     encoding="utf-8",
                 )
             else:
@@ -1699,7 +1704,7 @@ class CliTest(unittest.TestCase):
                 shim.chmod(0o755)
 
             ps_file = str(ps1_path).replace("'", "''")
-            cfg_arg = str(cfg_path).replace("'", "''")
+            cfg_quoted = f'"{str(cfg_path).replace(chr(39), chr(39)*2)}"'
             ps_test = (
                 "$ErrorActionPreference = 'Stop'\n"
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
@@ -1717,9 +1722,9 @@ class CliTest(unittest.TestCase):
                 "    'nekopull daemon --interval=1',\n"
                 "    'nekopull completion ',\n"
                 "    'nekopull completion powershell ',\n"
-                f"    'nekopull --config {cfg_arg} run --show ',\n"
-                f"    'nekopull --config {cfg_arg} forget s1 --episode ',\n"
-                f"    'nekopull --config={cfg_arg} forget s1 --episode=S03'\n"
+                f"    'nekopull --config {cfg_quoted} run --show ',\n"
+                f"    'nekopull --config {cfg_quoted} forget s1 --episode ',\n"
+                f"    'nekopull --config={cfg_quoted} forget s1 --episode=S03'\n"
                 ")\n"
                 "$out = @{}\n"
                 "foreach ($c in $cases) {\n"
@@ -1784,12 +1789,12 @@ class CliTest(unittest.TestCase):
                 )
                 for shell_name in ("bash", "zsh", "powershell"):
                     self.assertNotIn(shell_name, data["nekopull completion powershell "]["texts"])
-                show_case = f"nekopull --config {cfg_arg} run --show "
+                show_case = f"nekopull --config {cfg_quoted} run --show "
                 self.assertEqual(data[show_case]["texts"], ["s1"])
                 self.assertEqual(data[show_case]["labels"], ["s1 -- Canonical One"])
-                ep_case = f"nekopull --config {cfg_arg} forget s1 --episode "
+                ep_case = f"nekopull --config {cfg_quoted} forget s1 --episode "
                 self.assertEqual(data[ep_case]["texts"], ["S03E09"])
-                ep_eq_case = f"nekopull --config={cfg_arg} forget s1 --episode=S03"
+                ep_eq_case = f"nekopull --config={cfg_quoted} forget s1 --episode=S03"
                 self.assertEqual(data[ep_eq_case]["texts"], ["--episode=S03E09"])
 
     def test_completions_list_titles_for_the_menu(self):
@@ -2180,6 +2185,7 @@ class CliTest(unittest.TestCase):
                 return 0
 
             with mock.patch("nekopull.LOG_MAX_BYTES", 120), \
+                    mock.patch("nekopull.secret_store_available", return_value=False), \
                     mock.patch("nekopull._run_once", side_effect=fake_run), \
                     contextlib.redirect_stderr(io.StringIO()):
                 code = nekopull.main(
@@ -2218,6 +2224,233 @@ class CliTest(unittest.TestCase):
     def test_log_backups_rejects_negative(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             nekopull.build_parser().parse_args(["--log-backups", "-1", "verify"])
+
+
+class AuditFixesTest(unittest.TestCase):
+    def test_stub_config_handles_escaped_quotes_multiline_and_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "foo\\"bar"\n\n'
+                '[client]\nusername = "user"\npassword = """line1\nline2"""\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            if sys.platform != "win32":
+                os.chmod(path, 0o600)
+            with mock.patch("nekopull.sys.platform", "linux"), \
+                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+                    mock.patch(
+                        "nekopull.subprocess.run",
+                        return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+                    ):
+                cfg = load_config(path)
+            self.assertEqual(cfg.apikey, 'foo"bar')
+            self.assertEqual(cfg.client.password, "line1\nline2")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('apikey = "keyring"', text)
+            self.assertIn('password = "keyring"', text)
+            self.assertNotIn("line2", text)
+            self.assertNotIn("bar", text)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_annotate_preserves_file_permissions(self):
+        if sys.platform == "win32":
+            self.skipTest("POSIX file mode test")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
+            os.chmod(path, 0o600)
+            options = SimpleNamespace(config=path, dry_run=False)
+            with mock.patch("nekopull.media_title", return_value="Canonical One"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    nekopull.command_annotate(load_config(path, migrate=False), options), 0
+                )
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_run_once_does_not_record_client_add_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            config = load_config(path, migrate=False)
+            fake_client = mock.MagicMock()
+            fake_client.default_download_dir.return_value = "/downloads"
+            fake_client.add.return_value = "error"
+            with mock.patch("nekopull.fetch_feed", return_value=([make_release()], "Show Title")), \
+                    mock.patch("nekopull.make_client", return_value=fake_client):
+                code = nekopull._run_once(config)
+            self.assertEqual(code, 1)
+            with State(config.state_path) as state:
+                self.assertFalse(state.has_episode("s1", 1, 1))
+                self.assertIsNone(state.last_poll("s1"))
+
+    def test_underscore_separated_titles_parse(self):
+        r1 = nekopull.release_from_item(
+            {"title": "Show_S01E03_1080p_WEB-DL.mkv {Tags:L2}", "infohash": "a" * 40}, {}
+        )
+        self.assertEqual((r1.season, r1.episode), (1, 3))
+        self.assertEqual(r1.resolution, "1080p")
+
+        self.assertEqual(nekopull.parse_episode("[Group]_Show_-_05_[1080p_10bit].mkv"), (0, 5, False))
+        r2 = nekopull.release_from_item(
+            {"title": "[Group]_Show_-_05_[1080p_10bit].mkv", "infohash": "b" * 40},
+            {"ep5": {"season": 1, "episode": 5, "absolute": 5, "airDateUtc": "2020-01-01T00:00:00Z"}},
+        )
+        self.assertEqual((r2.season, r2.episode), (1, 5))
+        self.assertEqual(r2.resolution, "1080p")
+
+    def test_unmapped_release_rejected_when_no_episodes_have_aired(self):
+        future = "2099-01-01T00:00:00Z"
+        episodes = {
+            "ep1": {"season": 1, "episode": 1, "absolute": 1, "airDateUtc": future},
+        }
+        rel = nekopull.release_from_item(
+            {"title": "Show S01E02 1080p", "infohash": "c" * 40},
+            episodes=episodes,
+        )
+        self.assertFalse(rel.aired)
+
+    def test_unmapped_title_episode_inherits_absolute_number(self):
+        past = "2020-01-01T00:00:00Z"
+        episodes = {
+            "ep55": {"season": 2, "episode": 7, "absolute": 55, "airDateUtc": past},
+        }
+        rel = nekopull.release_from_item(
+            {"title": "Show S02E07 1080p", "infohash": "d" * 40},
+            episodes=episodes,
+        )
+        self.assertEqual(rel.absolute, 55)
+        self.assertTrue(passes_filters(rel, Defaults(), 55))
+        self.assertFalse(passes_filters(rel, Defaults(), 56))
+
+    def test_rank_respects_groups_preference_order(self):
+        settings = Defaults(resolutions=["1080p"], groups=["FirstGroup", "SecondGroup"])
+        first = make_release(group="firstgroup")
+        second = make_release(group="secondgroup")
+        other = make_release(group="other")
+        self.assertLess(rank(first, settings), rank(second, settings))
+        self.assertLess(rank(second, settings), rank(other, settings))
+
+    def test_config_validates_and_normalizes_levels_resolutions_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n'
+                '[defaults]\nresolutions = "1080P"\ngroups = "Erai-raws"\nlevels = 2\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            cfg = load_config(path, migrate=False)
+            self.assertEqual(cfg.defaults.resolutions, ["1080p"])
+            self.assertEqual(cfg.defaults.groups, ["Erai-raws"])
+            self.assertEqual(cfg.defaults.levels, [2])
+
+            bad = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\nlevels = "high"\n\n[[show]]\nmedia_id = "s1"\n',
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad, migrate=False)
+
+    def test_network_timeout_retries_and_final_429_does_not_sleep(self):
+        sleeps: list[float] = []
+        with mock.patch("nekopull.urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
+                mock.patch("nekopull.time.sleep", side_effect=sleeps.append):
+            with self.assertRaises(nekopull.NekobtError):
+                nekopull.http_get("https://example.invalid/", attempts=2)
+        self.assertEqual(len(sleeps), 1)
+
+        sleeps.clear()
+        hdrs = http.client.HTTPMessage()
+        hdrs["Retry-After"] = "5"
+        err = urllib.error.HTTPError("https://example.invalid/", 429, "Too Many Requests", hdrs, None)
+        with mock.patch("nekopull.urllib.request.urlopen", side_effect=err), \
+                mock.patch("nekopull.time.sleep", side_effect=sleeps.append):
+            with self.assertRaises(nekopull.NekobtError):
+                nekopull.http_get("https://example.invalid/", attempts=1)
+        self.assertEqual(sleeps, [])
+
+        client = Transmission(ClientConfig())
+        with mock.patch("nekopull.urllib.request.urlopen", side_effect=TimeoutError("rpc timeout")):
+            with self.assertRaises(ClientError):
+                client.version()
+
+    def test_command_forget_canonicalizes_media_id_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.db"
+            cfg_path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(state_path))}\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
+            cfg = load_config(cfg_path, migrate=False)
+            with State(state_path) as state:
+                state.record("s1", make_release(season=1, episode=2))
+                state.mark_polled("s1", 12345)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = nekopull.command_forget(
+                    cfg, SimpleNamespace(shows=["S1"], episode=None, dry_run=False)
+                )
+            self.assertEqual(code, 0)
+            with State(state_path) as state:
+                self.assertFalse(state.has_episode("s1", 1, 2))
+                self.assertIsNone(state.last_poll("s1"))
+
+    def test_load_config_expands_tilde(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / "my.toml"
+            cfg.write_text('apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": tmp, "USERPROFILE": tmp}):
+                loaded = load_config("~/my.toml", migrate=False)
+            self.assertEqual(loaded.apikey, "k")
+
+    def test_sqlite_readonly_uri_handles_unc(self):
+        fake_unc = mock.MagicMock()
+        fake_resolved = mock.MagicMock()
+        fake_resolved.__str__ = lambda _self: "\\\\server\\share\\state.db"
+        fake_resolved.as_uri.return_value = "file://server/share/state.db"
+        fake_unc.resolve.return_value = fake_resolved
+        self.assertEqual(
+            nekopull._sqlite_readonly_uri(fake_unc),
+            "file:////server/share/state.db?mode=ro",
+        )
+
+    def test_subdir_rejects_drive_prefix_and_trailing_dots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("D:/evil", "C:rel", "folder.", "CON.txt"):
+                path = write_config(
+                    tmp, f'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nsubdir = "{bad}"\n'
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(path, migrate=False)
+        self.assertEqual(nekopull._safe_subdir_name("Title. .", "s1"), "Title")
+
+    def test_headless_unhandled_exception_logged_to_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "nekopull.log"
+            cfg_path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
+            with mock.patch("nekopull.sys.stderr", None), \
+                    mock.patch("nekopull._default_log_path", return_value=log_path), \
+                    mock.patch("nekopull.secret_store_available", return_value=False), \
+                    mock.patch("nekopull._run_once", side_effect=OSError("disk full")):
+                code = nekopull.main(["--config", str(cfg_path), "run"])
+            self.assertEqual(code, 2)
+            content = log_path.read_text(encoding="utf-8")
+            self.assertIn("ERROR unhandled error", content)
+            self.assertIn("OSError: disk full", content)
+
+    def test_completion_equals_forms(self):
+        bash_script = nekopull._bash_completion()
+        zsh_script = nekopull._zsh_completion()
+        self.assertIn('printf \'%s\\n\' "${COMP_WORDS[i+2]}"', bash_script)
+        self.assertIn('if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi', bash_script)
+        self.assertIn("local prefix=${cur%%=*}", zsh_script)
+        self.assertIn("compset -P '*='", zsh_script)
 
 
 class ClientRegistryTest(unittest.TestCase):

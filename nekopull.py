@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import http.client
 import json
 import logging
 import logging.handlers
@@ -78,11 +79,11 @@ def _default_log_path() -> Path:
 # --- release title parsing -------------------------------------------------
 
 _TAGS = re.compile(r"\s*\{Tags:([^}]*)\}\s*$")
-_EP_SXXEYY = re.compile(r"(?i)\bS(\d{1,2})E(\d{1,3})(?:v(\d+))?\b")
-_EP_NXNN = re.compile(r"(?i)\b(\d{1,2})x(\d{1,3})(?:v(\d+))?\b")
-_EP_PREFIXED = re.compile(r"(?i)\bEP?(\d{1,4})(?:v(\d+))?\b")
-_EP_DASH = re.compile(r"(?:^|\s)-\s(\d{1,4})(?:v(\d+))?(?=[\s\[(]|$)")
-_RESOLUTION = re.compile(r"(?i)\b(2160p|1440p|1080p|720p|576p|480p)\b")
+_EP_SXXEYY = re.compile(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,3})(?:v(\d+))?(?![A-Za-z0-9])")
+_EP_NXNN = re.compile(r"(?i)(?<![A-Za-z0-9])(\d{1,2})x(\d{1,3})(?:v(\d+))?(?![A-Za-z0-9])")
+_EP_PREFIXED = re.compile(r"(?i)(?<![A-Za-z0-9])EP?(\d{1,4})(?:v(\d+))?(?![A-Za-z0-9])")
+_EP_DASH = re.compile(r"(?:^|[\s_])-[\s_](\d{1,4})(?:v(\d+))?(?=[\s_\[(]|$)")
+_RESOLUTION = re.compile(r"(?i)(?<![A-Za-z0-9])(2160p|1440p|1080p|720p|576p|480p)(?![A-Za-z0-9])")
 
 
 
@@ -316,12 +317,14 @@ def release_from_item(
         episode_source = "title" if episode > 0 else ""
         entry = by_pair.get((season, episode))
         if entry is not None:
+            if absolute is None:
+                absolute = int(entry.get("absolute") or 0) or None
             aired = _aired(entry, now)
         elif was_absolute:
             aired = False  # an absolute number the media does not know
         else:
             # unmapped title episode: accept it only if the site has aired that far
-            aired = latest_aired is None or (season, episode) <= latest_aired
+            aired = (not episodes) or (latest_aired is not None and (season, episode) <= latest_aired)
         LOG.debug(
             "unmapped torrent %s (%s): title S%02dE%02d -> S%02dE%02d, aired=%s%s",
             infohash[:8],
@@ -388,21 +391,25 @@ def http_get(
                 return response.read()
         except urllib.error.HTTPError as exc:
             last_error = exc
-            if exc.code == 429:
-                wait = _retry_after(exc.headers.get("Retry-After"), attempt)
+            code = exc.code
+            retry_after = exc.headers.get("Retry-After")
+            exc.close()
+            if code == 429 and attempt < attempts:
+                wait = _retry_after(retry_after, attempt)
                 LOG.warning("rate limited by nekoBT, waiting %ss", wait)
                 time.sleep(wait)
                 continue
-            if exc.code >= 500 and attempt < attempts:
+            if code >= 500 and attempt < attempts:
                 time.sleep(attempt)
                 continue
-            raise NekobtError(f"HTTP {exc.code} for {url}") from exc
-        except urllib.error.URLError as exc:
+            raise NekobtError(f"HTTP {code} for {url}") from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
             last_error = exc
             if attempt < attempts:
                 time.sleep(attempt)
                 continue
-            raise NekobtError(f"cannot reach nekoBT: {exc.reason}") from exc
+            reason = getattr(exc, "reason", exc)
+            raise NekobtError(f"cannot reach nekoBT: {reason}") from exc
     raise NekobtError(f"giving up on {url}: {last_error}")
 
 
@@ -896,7 +903,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 def _safe_subdir_name(title: str, fallback: str) -> str:
     """Turn a show title into a safe single-segment folder name."""
     cleaned = _UNSAFE_DIR_CHARS.sub(" ", title)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned or cleaned in {".", ".."} or cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         return fallback
     return cleaned
@@ -913,10 +920,46 @@ def _subdir_value(path: Path, where: str, value) -> bool | str | None:
         raise ConfigError(f"{path}: {where} `subdir` must be a non-empty relative folder name")
     if text.startswith("/"):
         raise ConfigError(f"{path}: {where} `subdir` must be relative, not an absolute path")
-    parts = [part for part in text.split("/") if part]
+    parts = [part.strip() for part in text.split("/") if part.strip()]
     if not parts or any(part in {".", ".."} for part in parts):
         raise ConfigError(f"{path}: {where} `subdir` must not contain '.' or '..' segments")
+    for part in parts:
+        if ":" in part or part.endswith(".") or part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            raise ConfigError(f"{path}: {where} `subdir` contains invalid folder name {part!r}")
     return "/".join(parts)
+
+
+def _level_list(path: Path, where: str, value) -> list[int] | None:
+    if value is None:
+        return None
+    levels: list[int] = []
+    for item in _as_list(value):
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ConfigError(f"{path}: {where} `levels` entries must be integers")
+        levels.append(int(item))
+    return levels
+
+
+def _resolution_list(path: Path, where: str, value) -> list[str] | None:
+    if value is None:
+        return None
+    resolutions: list[str] = []
+    for item in _as_list(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{path}: {where} `resolutions` entries must be non-empty strings")
+        resolutions.append(item.strip().lower())
+    return resolutions
+
+
+def _group_list(path: Path, where: str, value) -> list[str] | None:
+    if value is None:
+        return None
+    groups: list[str] = []
+    for item in _as_list(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{path}: {where} `groups` entries must be non-empty strings")
+        groups.append(item.strip())
+    return groups
 
 
 def _codec_list(path: Path, where: str, value) -> list[str] | None:
@@ -939,7 +982,7 @@ def load_config(
     cache: dict[str, str] | None = None,
     resolve: bool = True,
 ) -> Config:
-    path = Path(path)
+    path = Path(path).expanduser()
     try:
         with path.open("rb") as handle:
             raw = tomllib.load(handle)
@@ -984,10 +1027,16 @@ def load_config(
     for key, value in raw.get("defaults", {}).items():
         if key not in _DEFAULT_KEYS:
             raise ConfigError(f"{path}: unknown defaults key `{key}`")
-        if key == "codec":
+        if key == "levels":
+            defaults.levels = _level_list(path, "[defaults]", value) or []
+        elif key == "codec":
             defaults.codecs = _codec_list(path, "[defaults]", value) or []
         elif key == "type":
             defaults.video_types = _video_type_list(path, "[defaults]", value) or []
+        elif key == "resolutions":
+            defaults.resolutions = _resolution_list(path, "[defaults]", value) or []
+        elif key == "groups":
+            defaults.groups = _group_list(path, "[defaults]", value) or []
         elif key == "batch":
             if not isinstance(value, bool):
                 raise ConfigError(f"{path}: [defaults] `batch` must be true or false")
@@ -1033,11 +1082,11 @@ def load_config(
         shows.append(
             Show(
                 media_id=str(media_id),
-                levels=entry.get("levels"),
+                levels=_level_list(path, f"show #{index}", entry.get("levels")),
                 codecs=_codec_list(path, f"show #{index}", entry.get("codec")),
                 video_types=_video_type_list(path, f"show #{index}", entry.get("type")),
-                resolutions=entry.get("resolutions"),
-                groups=entry.get("groups"),
+                resolutions=_resolution_list(path, f"show #{index}", entry.get("resolutions")),
+                groups=_group_list(path, f"show #{index}", entry.get("groups")),
                 allow_batch=entry.get("batch"),
                 private_magnet=entry.get("private_magnet"),
                 subdir=_subdir_value(path, f"show #{index}", entry.get("subdir")),
@@ -1322,6 +1371,33 @@ def store_secret(name: str, value: str) -> bool:
     return True
 
 
+_TOML_STRING = (
+    r'(?:"""(?:[^"\\]|\\.|"(?!""))*"""'
+    r"|'''(?:[^']|'(?!''))*'''"
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|'[^'\n]*')"
+)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777
+    temporary = path.with_name(path.name + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(text)
+        shutil.copymode(path, temporary)
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _stub_config(path: Path, keys: list[str]) -> bool:
     """Replace migrated credential values with the stub, in one write."""
     try:
@@ -1331,20 +1407,17 @@ def _stub_config(path: Path, keys: list[str]) -> bool:
         return False
     for key in keys:
         pattern = re.compile(
-            rf'^(?P<lead>\s*{re.escape(key)}\s*=\s*)(?P<quote>["\']).*?(?P=quote)',
+            rf"^(?P<lead>\s*{re.escape(key)}\s*=\s*){_TOML_STRING}",
             re.MULTILINE,
         )
         text, count = pattern.subn(lambda match: f'{match.group("lead")}"{SECRET_STUB}"', text, count=1)
         if not count:
             LOG.warning("cannot find `%s =` in %s", key, path)
             return False
-    temporary = path.with_name(path.name + ".tmp")
     try:
-        temporary.write_text(text, encoding="utf-8")
-        os.replace(temporary, path)
+        _atomic_write_text(path, text)
     except OSError as exc:
         LOG.warning("cannot rewrite %s: %s", path, exc)
-        temporary.unlink(missing_ok=True)
         return False
     LOG.info("credentials moved to %s; %s now uses the stub", _secret_backend_name(), path)
     return True
@@ -1375,13 +1448,26 @@ CREATE TABLE IF NOT EXISTS media (
 """
 
 
+def _sqlite_readonly_uri(path: Path) -> str:
+    resolved = path.resolve()
+    raw = str(resolved)
+    if raw.startswith("\\\\?\\UNC\\"):
+        resolved = Path("\\\\" + raw[8:])
+    elif raw.startswith("\\\\?\\"):
+        resolved = Path(raw[4:])
+    uri = resolved.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://") :]
+    return f"{uri}?mode=ro"
+
+
 class State:
     """Remembers which releases and episodes were already handed off."""
 
     def __init__(self, path: Path | str, *, readonly: bool = False):
         path = Path(path)
         if readonly:
-            self._connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            self._connection = sqlite3.connect(_sqlite_readonly_uri(path), uri=True)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         creating = not path.exists()
@@ -1573,9 +1659,12 @@ class Transmission(TorrentClient):
                     if not self.session_id:
                         raise ClientError("Transmission did not send a session id") from exc
                     continue
-                raise ClientError(f"Transmission HTTP {exc.code}") from exc
-            except urllib.error.URLError as exc:
-                raise ClientError(f"cannot reach Transmission: {exc.reason}") from exc
+                code = exc.code
+                exc.close()
+                raise ClientError(f"Transmission HTTP {code}") from exc
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                raise ClientError(f"cannot reach Transmission: {reason}") from exc
             try:
                 answer = json.loads(body)
             except json.JSONDecodeError as exc:
@@ -1641,7 +1730,9 @@ def _rejection_reason(
         if isinstance(begin, tuple):
             if release.episode_key < begin:
                 return f"before begin {begin}"
-        elif release.absolute is not None and release.absolute < begin:
+        elif release.absolute is None:
+            return f"no absolute episode number for begin {begin}"
+        elif release.absolute < begin:
             return f"before begin {begin}"
     if settings.levels and release.level not in settings.levels:
         return f"level {release.level!r} not in {settings.levels}"
@@ -1688,8 +1779,7 @@ def rank(release: Release, settings: Defaults) -> tuple:
     Each configured list doubles as a preference order, so the first entry wins
     a tie. Anything still tied falls back to feed order, i.e. the newest release.
     """
-    preferred = {group.lower() for group in settings.groups}
-    group_rank = 0 if not preferred else (0 if (release.group or "").lower() in preferred else 1)
+    group_rank = _preference((release.group or "").lower(), [group.lower() for group in settings.groups])
     level = release.level if release.level is not None else -1
     return (
         group_rank,
@@ -1814,7 +1904,7 @@ def command_daemon(config: Config, options: argparse.Namespace) -> int:
     if config.client.password:
         secrets["client-password"] = config.client.password
 
-    path = Path(options.config)
+    path = Path(options.config).expanduser()
     interval = _daemon_interval(config, options)
     LOG.info(
         "holding credentials in memory; polling every %ss, watching %s, state %s",
@@ -2026,6 +2116,11 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                     failures += 1
                     handed_over = False
                     break
+                if result not in {"added", "duplicate"}:
+                    LOG.error("%s (%s)%s", description, result, suffix)
+                    failures += 1
+                    handed_over = False
+                    continue
                 LOG.info("%s (%s)%s", description, result, suffix)
                 if result == "added":
                     added += 1
@@ -2122,11 +2217,13 @@ def _forget_episode(spec: str) -> tuple[int, int]:
 def command_forget(config: Config, options: argparse.Namespace) -> int:
     """Drop recorded state so the next poll offers the episodes again."""
     episodes = [_forget_episode(spec) for spec in options.episode or []]
-    known = {show.media_id.lower() for show in config.shows}
+    by_lower = {show.media_id.lower(): show.media_id for show in config.shows}
     verb = "would forget" if options.dry_run else "forgot"
     with State(config.state_path) as state:
-        for media_id in options.shows:
-            note = "" if media_id.lower() in known else " (not in the config)"
+        for raw_id in options.shows:
+            canonical = by_lower.get(raw_id.lower())
+            media_id = canonical or raw_id
+            note = "" if canonical is not None else " (not in the config)"
             if episodes:
                 for episode in episodes:
                     if options.dry_run:
@@ -2155,7 +2252,7 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
 
 def command_annotate(config: Config, options: argparse.Namespace) -> int:
     """Rewrite the trailing comment on each media_id line with nekoBT's title."""
-    path = options.config
+    path = Path(options.config).expanduser()
     try:
         original = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -2196,13 +2293,10 @@ def command_annotate(config: Config, options: argparse.Namespace) -> int:
 
     updated = "".join(out)
     if updated != original and not options.dry_run:
-        temporary = path.with_name(path.name + ".tmp")
         try:
-            temporary.write_text(updated, encoding="utf-8")
-            os.replace(temporary, path)
+            _atomic_write_text(path, updated)
         except OSError as exc:
             print(f"error: cannot rewrite {path}: {exc}", file=sys.stderr)
-            temporary.unlink(missing_ok=True)
             return 2
 
     verb = "would annotate" if options.dry_run else "annotated"
@@ -2287,7 +2381,13 @@ _nekopull_config() {
     for ((i = 1; i < COMP_CWORD; i++)); do
         word="${COMP_WORDS[i]}"
         case "$word" in
-            --config) printf '%s\n' "${COMP_WORDS[i+1]}"; return ;;
+            --config)
+                if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then
+                    printf '%s\n' "${COMP_WORDS[i+2]}"
+                else
+                    printf '%s\n' "${COMP_WORDS[i+1]}"
+                fi
+                return ;;
             --config=*) printf '%s\n' "${word#--config=}"; return ;;
         esac
     done
@@ -2384,7 +2484,8 @@ _nekopull() {
     while (( i < COMP_CWORD )); do
         word="${COMP_WORDS[i]}"
         case "$word" in
-            --config|--log-file|--log-backups) (( i += 2 )) ;;
+            --config|--log-file|--log-backups)
+                if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi ;;
             run|lookup|list|annotate|forget|daemon|verify|completion) cmd="$word"; break ;;
             *) (( i++ )) ;;
         esac
@@ -2492,9 +2593,10 @@ _nekopull_shows() {
     done < <(_nekopull_list)
     ids=(${(f)"$(_nekopull_ids)"})
     (( $#ids )) || return 1
-    if [[ $cur == --show=* ]]; then
+    if [[ $cur == --show=* || $cur == --episodes=* ]]; then
+        local prefix=${cur%%=*}
         for id in $ids; do
-            cand+=("--show=$id")
+            cand+=("$prefix=$id")
         done
         compadd -a cand
         return 0
@@ -2516,6 +2618,11 @@ _nekopull() {
     local cur=${words[CURRENT]} prev=${words[CURRENT-1]} cmd="" word i
     local -a opts ids
     if [[ $prev == --config || $prev == --log-file ]]; then
+        _files
+        return
+    fi
+    if [[ $cur == --config=* || $cur == --log-file=* ]]; then
+        compset -P '*='
         _files
         return
     fi
@@ -2549,7 +2656,12 @@ _nekopull() {
         compadd -- 30m 1h 6h 1d
         return
     fi
-    if [[ $prev == --limit || $prev == --log-backups ]]; then
+    if [[ $cur == --interval=* ]]; then
+        compset -P '*='
+        compadd -- 30m 1h 6h 1d
+        return
+    fi
+    if [[ $prev == --limit || $prev == --log-backups || $cur == --limit=* || $cur == --log-backups=* ]]; then
         return
     fi
     i=2
@@ -2601,7 +2713,11 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
     for ($i = 1; $i -lt $elements.Count; $i++) {
         $el = $elements[$i]
         if ($el.Extent.EndOffset -lt $cursorPosition -or ($el.Extent.EndOffset -eq $cursorPosition -and -not $wordToComplete)) {
-            $tokens += $el.Extent.Text
+            if ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $tokens += $el.Value
+            } else {
+                $tokens += $el.Extent.Text
+            }
         }
     }
     $prev = if ($tokens.Count -gt 0) { $tokens[$tokens.Count - 1] } else { '' }
@@ -2953,6 +3069,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         except KeyboardInterrupt:
             return 130
+        except Exception:
+            if file_handler is not None:
+                LOG.exception("unhandled error")
+                return 2
+            raise
     finally:
         if file_handler is not None:
             logging.getLogger().removeHandler(file_handler)

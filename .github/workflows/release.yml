@@ -21,17 +21,20 @@ jobs:
 
       - name: Install PyInstaller and Inno Setup
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip pyinstaller
           choco install innosetup --yes --no-progress
 
       - name: Build Windows executables and installer
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m PyInstaller --clean --noconfirm windows/nekopull.spec
           $version = python -c "import nekopull; print(nekopull.__version__)"
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" windows/nekopull.iss
 
       - name: Smoke-test silent install and uninstall
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = python -c "import nekopull; print(nekopull.__version__)"
           $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
           $installDir = Join-Path $env:RUNNER_TEMP "nekopull-install"
@@ -68,11 +71,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = python -c "import nekopull; print(nekopull.__version__)"
           $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
           $tag = $env:GITHUB_REF_NAME
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $exists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($exists) {
             gh release upload $tag $setup --clobber
           } else {
             gh release create $tag $setup --title "nekopull $version" --generate-notes
