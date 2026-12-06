@@ -2,8 +2,9 @@
 
 # API key. Optional: without it nekoBT searches run anonymously, with lower
 # rate limits and public magnets only. Uncomment and fill in if you have one.
-# On the first `run` or `verify`, nekopull moves it into libsecret when
-# secret-tool is available, leaving `apikey = "libsecret"` behind.
+# On the first `run` or `verify`, nekopull moves it into the OS secret store
+# (libsecret when secret-tool is available, or Windows Credential Manager),
+# leaving `apikey = "keyring"` behind.
 # apikey = "..."
 interval = "1d"          # time between daemon polls, e.g. 30m, 6h, 1d
 
@@ -29,7 +30,7 @@ type = "transmission"
 url = "http://127.0.0.1:9091/transmission/rpc"
 # download_dir = "/path/to/your/torrents"   # optional base dir (falls back to client default)
 # HTTP auth, if your client needs it. Written here in plain text it is moved to
-# libsecret on the next `run`/`verify` and replaced with "libsecret".
+# the OS secret store on the next `run`/`verify` and replaced with "keyring".
 username = ""
 password = ""
 

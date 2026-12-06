@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install PyInstaller and Inno Setup
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          choco install innosetup --yes --no-progress
+
+      - name: Build Windows executables and installer
+        run: |
+          python -m PyInstaller --clean --noconfirm windows/nekopull.spec
+          $version = python -c "import nekopull; print(nekopull.__version__)"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" windows/nekopull.iss
+
+      - name: Smoke-test silent install and uninstall
+        run: |
+          $version = python -c "import nekopull; print(nekopull.__version__)"
+          $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "nekopull-install"
+          $logFile = Join-Path $env:RUNNER_TEMP "nekopullw.log"
+          $missingCfg = Join-Path $env:RUNNER_TEMP "missing.toml"
+
+          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/CURRENTUSER", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
+
+          $cli = Join-Path $installDir "nekopull.exe"
+          $gui = Join-Path $installDir "nekopullw.exe"
+          $ver = & $cli --version
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch [regex]::Escape($version)) { throw "Unexpected --version: $ver" }
+
+          $psComp = & $cli completion powershell | Out-String
+          if ($LASTEXITCODE -ne 0 -or $psComp -notmatch 'Register-ArgumentCompleter') { throw "PowerShell completion check failed" }
+
+          $guiProc = Start-Process -FilePath $gui -ArgumentList "--log-file", $logFile, "--config", $missingCfg, "daemon" -Wait -PassThru
+          if ($guiProc.ExitCode -ne 2) { throw "Expected exit code 2 from nekopullw.exe, got $($guiProc.ExitCode)" }
+          $logText = Get-Content -Raw -Encoding UTF8 $logFile
+          if ($logText -notmatch 'ERROR config not found:') { throw "Expected error log missing: $logText" }
+
+          $unins = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($unins.ExitCode -ne 0) { throw "Uninstaller failed with $($unins.ExitCode)" }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: nekopull-windows-installer
+          path: dist/nekopull-*-setup.exe
+
+      - name: Publish installer to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = python -c "import nekopull; print(nekopull.__version__)"
+          $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup --clobber
+          } else {
+            gh release create $tag $setup --title "nekopull $version" --generate-notes
+          }

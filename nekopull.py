@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -26,7 +28,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 __version__ = "0.5.1"
 
@@ -42,18 +44,36 @@ _MAX_PAGES = 200
 MEDIA_SEARCH_URL = "https://nekobt.to/api/v1/media/search"
 USER_AGENT = f"nekopull/{__version__}"
 
-CONFIG_PATH = Path(
-    os.environ.get(
-        "NEKOPULL_CONFIG",
-        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nekopull/config.toml",
-    )
-)
-STATE_PATH = Path(
-    os.environ.get(
-        "NEKOPULL_STATE",
-        Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nekopull/state.db",
-    )
-).expanduser()
+def _default_config_path() -> Path:
+    override = os.environ.get("NEKOPULL_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData/Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "nekopull/config.toml"
+
+
+def _default_state_path() -> Path:
+    override = os.environ.get("NEKOPULL_STATE")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    return base / "nekopull/state.db"
+
+
+CONFIG_PATH = _default_config_path()
+STATE_PATH = _default_state_path()
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUPS = 3
+
+
+def _default_log_path() -> Path:
+    return _default_state_path().with_name("nekopull.log")
 
 # --- release title parsing -------------------------------------------------
 
@@ -713,7 +733,8 @@ DEFAULT_CLIENT_TYPE = "transmission"
 DEFAULT_CLIENT_URL = "http://127.0.0.1:9091/transmission/rpc"
 SECRET_SERVICE = "nekopull"
 SECRET_APIKEY = "apikey"
-APIKEY_STUB = "libsecret"
+SECRET_STUB = "keyring"
+_SECRET_STUBS = frozenset({SECRET_STUB, "libsecret"})
 
 
 @dataclass(slots=True)
@@ -860,13 +881,23 @@ def _toggle(path: Path, where: str, key: str, value) -> bool | None:
 
 
 _UNSAFE_DIR_CHARS = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 def _safe_subdir_name(title: str, fallback: str) -> str:
     """Turn a show title into a safe single-segment folder name."""
     cleaned = _UNSAFE_DIR_CHARS.sub(" ", title)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".").strip()
-    if not cleaned or cleaned in {".", ".."}:
+    if not cleaned or cleaned in {".", ".."} or cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         return fallback
     return cleaned
 
@@ -924,7 +955,7 @@ def load_config(
             f" (known: {', '.join(sorted(_TOP_LEVEL_KEYS))})"
         )
 
-    stash = migrate and secret_tool_available()
+    stash = migrate and secret_store_available()
     secrets = {} if cache is None else cache
     stubbed: list[str] = []
     apikey = _credential(
@@ -937,14 +968,15 @@ def load_config(
         cache=secrets,
         resolve=resolve,
     )
-    if not apikey and str(raw.get("apikey")) == APIKEY_STUB:
-        apikey_source = "libsecret (not read)"
+    backend = _secret_backend_name()
+    if not apikey and str(raw.get("apikey")) in _SECRET_STUBS:
+        apikey_source = f"{backend} (not read)"
     elif not apikey:
         apikey_source = "none (anonymous)"
-    elif str(raw.get("apikey")) == APIKEY_STUB:
-        apikey_source = f"libsecret ({SECRET_SERVICE}/{SECRET_APIKEY})"
+    elif str(raw.get("apikey")) in _SECRET_STUBS:
+        apikey_source = f"{backend} ({SECRET_SERVICE}/{SECRET_APIKEY})"
     elif "apikey" in stubbed:
-        apikey_source = "libsecret (migrated)"
+        apikey_source = f"{backend} (migrated)"
     else:
         apikey_source = "config file"
 
@@ -1062,7 +1094,7 @@ def load_config(
     )
     if stubbed and not _stub_config(path, stubbed):
         raise ConfigError(
-            f"{path}: stored credentials in libsecret but could not rewrite the file;"
+            f"{path}: stored credentials in {_secret_backend_name()} but could not rewrite the file;"
             " replace them with the stub by hand"
         )
 
@@ -1083,6 +1115,10 @@ def load_config(
     )
 
 
+def _secret_backend_name() -> str:
+    return "wincred" if sys.platform == "win32" else "libsecret"
+
+
 def _credential(
     path: Path,
     table: dict,
@@ -1101,7 +1137,7 @@ def _credential(
             raise ConfigError(f"{path}: `{key}` is required")
         return ""
     value = str(value)
-    if value == APIKEY_STUB:
+    if value in _SECRET_STUBS:
         if not resolve:
             return ""  # this command has no use for the secret
         if cache is not None and name in cache:
@@ -1112,7 +1148,7 @@ def _credential(
                 cache[name] = stored
             return stored
         raise ConfigError(
-            f"{path}: no {name} in libsecret. Put it back as {key} = \"...\""
+            f"{path}: no {name} in {_secret_backend_name()}. Put it back as {key} = \"...\""
             " and nekopull will store it for you."
         )
     if stash and store_secret(name, value):
@@ -1122,8 +1158,112 @@ def _credential(
     return value
 
 
+_CRED_TYPE_GENERIC = 1
+_CRED_PERSIST_LOCAL_MACHINE = 2
+_WIN_ERROR_NOT_FOUND = 1168
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _CREDENTIALW(ctypes.Structure):
+    _fields_ = [
+        ("Flags", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+        ("TargetName", ctypes.c_wchar_p),
+        ("Comment", ctypes.c_wchar_p),
+        ("LastWritten", _FILETIME),
+        ("CredentialBlobSize", ctypes.c_uint32),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+        ("Persist", ctypes.c_uint32),
+        ("AttributeCount", ctypes.c_uint32),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", ctypes.c_wchar_p),
+        ("UserName", ctypes.c_wchar_p),
+    ]
+
+
+def _wincred_dll():
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "WinDLL", None)
+    if windll is None:
+        return None
+    try:
+        advapi32 = windll("advapi32", use_last_error=True)
+    except OSError as exc:
+        LOG.warning("cannot load advapi32.dll: %s", exc)
+        return None
+    advapi32.CredReadW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(_CREDENTIALW)),
+    ]
+    advapi32.CredReadW.restype = ctypes.c_int
+    advapi32.CredWriteW.argtypes = [ctypes.POINTER(_CREDENTIALW), ctypes.c_uint32]
+    advapi32.CredWriteW.restype = ctypes.c_int
+    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    advapi32.CredFree.restype = None
+    return advapi32
+
+
+def _wincred_read(name: str) -> str | None:
+    advapi32 = _wincred_dll()
+    if advapi32 is None:
+        return None
+    cred_ptr = ctypes.POINTER(_CREDENTIALW)()
+    target = f"{SECRET_SERVICE}/{name}"
+    if not advapi32.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(cred_ptr)):
+        err = ctypes.get_last_error()
+        if err != _WIN_ERROR_NOT_FOUND:
+            LOG.warning("cannot query wincred (%s): error %d", name, err)
+        return None
+    try:
+        cred = cred_ptr.contents
+        size = cred.CredentialBlobSize
+        if not size or not cred.CredentialBlob:
+            return None
+        raw = bytes(cred.CredentialBlob[:size])
+    finally:
+        advapi32.CredFree(cred_ptr)
+    if len(raw) % 2 == 0:
+        text = raw.decode("utf-16-le", errors="replace").rstrip("\x00")
+    else:
+        text = raw.decode("utf-8", errors="replace").rstrip("\x00")
+    return text.strip() or None
+
+
+def _wincred_store(name: str, value: str) -> bool:
+    advapi32 = _wincred_dll()
+    if advapi32 is None:
+        return False
+    raw = value.encode("utf-16-le")
+    blob = (ctypes.c_ubyte * len(raw))(*raw)
+    cred = _CREDENTIALW(
+        Type=_CRED_TYPE_GENERIC,
+        TargetName=f"{SECRET_SERVICE}/{name}",
+        Comment=f"nekopull {name}",
+        CredentialBlobSize=len(raw),
+        CredentialBlob=blob,
+        Persist=_CRED_PERSIST_LOCAL_MACHINE,
+        UserName=name,
+    )
+    if not advapi32.CredWriteW(ctypes.byref(cred), 0):
+        LOG.warning("wincred refused to store %s: error %d", name, ctypes.get_last_error())
+        return False
+    return True
+
+
 def secret_tool_available() -> bool:
     return shutil.which("secret-tool") is not None
+
+
+def secret_store_available() -> bool:
+    if sys.platform == "win32":
+        return _wincred_dll() is not None
+    return secret_tool_available()
 
 
 def _secret_command(*args: str) -> list[str]:
@@ -1132,6 +1272,8 @@ def _secret_command(*args: str) -> list[str]:
 
 def read_secret(name: str) -> str | None:
     """Return the stored credential, or None when it is not there."""
+    if sys.platform == "win32":
+        return _wincred_read(name)
     if not secret_tool_available():
         return None
     try:
@@ -1150,7 +1292,9 @@ def read_secret(name: str) -> str | None:
 
 
 def store_secret(name: str, value: str) -> bool:
-    """Write a credential to libsecret; True when it was stored."""
+    """Write a credential to the OS secret store; True when it was stored."""
+    if sys.platform == "win32":
+        return _wincred_store(name, value)
     if not secret_tool_available():
         return False
     try:
@@ -1181,7 +1325,7 @@ def store_secret(name: str, value: str) -> bool:
 def _stub_config(path: Path, keys: list[str]) -> bool:
     """Replace migrated credential values with the stub, in one write."""
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except OSError as exc:
         LOG.warning("cannot read %s to move credentials: %s", path, exc)
         return False
@@ -1190,19 +1334,19 @@ def _stub_config(path: Path, keys: list[str]) -> bool:
             rf'^(?P<lead>\s*{re.escape(key)}\s*=\s*)(?P<quote>["\']).*?(?P=quote)',
             re.MULTILINE,
         )
-        text, count = pattern.subn(lambda match: f'{match.group("lead")}"{APIKEY_STUB}"', text, count=1)
+        text, count = pattern.subn(lambda match: f'{match.group("lead")}"{SECRET_STUB}"', text, count=1)
         if not count:
             LOG.warning("cannot find `%s =` in %s", key, path)
             return False
     temporary = path.with_name(path.name + ".tmp")
     try:
-        temporary.write_text(text)
+        temporary.write_text(text, encoding="utf-8")
         os.replace(temporary, path)
     except OSError as exc:
         LOG.warning("cannot rewrite %s: %s", path, exc)
         temporary.unlink(missing_ok=True)
         return False
-    LOG.info("credentials moved to libsecret; %s now uses the stub", path)
+    LOG.info("credentials moved to %s; %s now uses the stub", _secret_backend_name(), path)
     return True
 
 
@@ -1237,7 +1381,7 @@ class State:
     def __init__(self, path: Path | str, *, readonly: bool = False):
         path = Path(path)
         if readonly:
-            self._connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            self._connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         creating = not path.exists()
@@ -1752,6 +1896,10 @@ def _parse_interval(value: str) -> int:
     return int(match.group(1)) * _INTERVAL_SECONDS[match.group(2)]
 
 
+def _is_windows_path(path: str) -> bool:
+    return "\\" in path or (len(path) >= 2 and path[0].isalpha() and path[1] == ":")
+
+
 def _resolve_download_dir(
     base_dir: str | None,
     subdir: bool | str,
@@ -1772,6 +1920,8 @@ def _resolve_download_dir(
         raise ClientError(
             f"{client.name} did not report a default download directory; set [client].download_dir"
         )
+    if _is_windows_path(base):
+        return str(PureWindowsPath(base) / PureWindowsPath(*folder.split("/")))
     return str(PurePosixPath(base) / folder)
 
 
@@ -2007,7 +2157,7 @@ def command_annotate(config: Config, options: argparse.Namespace) -> int:
     """Rewrite the trailing comment on each media_id line with nekoBT's title."""
     path = options.config
     try:
-        original = path.read_text()
+        original = path.read_text(encoding="utf-8")
     except OSError as exc:
         print(f"error: cannot read {path}: {exc}", file=sys.stderr)
         return 2
@@ -2048,7 +2198,7 @@ def command_annotate(config: Config, options: argparse.Namespace) -> int:
     if updated != original and not options.dry_run:
         temporary = path.with_name(path.name + ".tmp")
         try:
-            temporary.write_text(updated)
+            temporary.write_text(updated, encoding="utf-8")
             os.replace(temporary, path)
         except OSError as exc:
             print(f"error: cannot rewrite {path}: {exc}", file=sys.stderr)
@@ -2098,7 +2248,7 @@ def command_verify(config: Config) -> int:
 
 
 _COMPLETIONS = {
-    "global": ["--config", "--version", "-v", "--verbose"],
+    "global": ["--config", "--version", "-v", "--verbose", "--log-file", "--log-backups"],
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit"],
@@ -2120,6 +2270,10 @@ _COMPLETION_BASH_CASES = "\n".join(
 )
 _COMPLETION_ZSH_CASES = "\n".join(
     f"        {name}) opts=({' '.join(options)});;" if options else f"        {name}) opts=();;"
+    for name, options in _COMPLETIONS["commands"].items()
+)
+_COMPLETION_PWSH_CASES = "\n".join(
+    f"        '{name}' {{ $opts = @({', '.join(repr(o) for o in options)}) }}"
     for name, options in _COMPLETIONS["commands"].items()
 )
 
@@ -2170,7 +2324,7 @@ _nekopull_show_arg() {
     while (( i < COMP_CWORD )); do
         word="${COMP_WORDS[i]}"
         case "$word" in
-            --episode|--show|--episodes|--config)
+            --episode|--show|--episodes|--config|--log-file|--log-backups)
                 if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi ;;
             -*) (( i++ )) ;;
             *) printf '%s\n' "$word"; return ;;
@@ -2209,25 +2363,28 @@ _nekopull() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local prev="${COMP_WORDS[COMP_CWORD-1]}"
     local opt="" cmd="" opts="" word i
-    if [[ "$prev" == "--config" ]]; then
+    if [[ "$prev" == "--config" || "$prev" == "--log-file" ]]; then
         _nekopull_files "$cur"
+        return 0
+    fi
+    if [[ "$prev" == "--log-backups" ]]; then
         return 0
     fi
     if [[ "$prev" == "=" ]]; then
         opt="${COMP_WORDS[COMP_CWORD-2]}"
         case "$opt" in
-            --config) _nekopull_files "$cur"; return 0 ;;
+            --config|--log-file) _nekopull_files "$cur"; return 0 ;;
             --show|--episodes) _nekopull_lines "$cur" _nekopull_ids; return 0 ;;
             --episode) _nekopull_lines "$cur" _nekopull_episodes; return 0 ;;
             --interval) _nekopull_offer "$cur" 30m 1h 6h 1d; return 0 ;;
-            --limit) return 0 ;;
+            --limit|--log-backups) return 0 ;;
         esac
     fi
     i=1
     while (( i < COMP_CWORD )); do
         word="${COMP_WORDS[i]}"
         case "$word" in
-            --config) (( i += 2 )) ;;
+            --config|--log-file|--log-backups) (( i += 2 )) ;;
             run|lookup|list|annotate|forget|daemon|verify|completion) cmd="$word"; break ;;
             *) (( i++ )) ;;
         esac
@@ -2258,8 +2415,8 @@ _nekopull() {
         forget)
             _nekopull_lines "$cur" _nekopull_ids ;;
         completion)
-            if [[ "$prev" != "bash" && "$prev" != "zsh" ]]; then
-                _nekopull_offer "$cur" bash zsh
+            if [[ "$prev" != "bash" && "$prev" != "zsh" && "$prev" != "powershell" ]]; then
+                _nekopull_offer "$cur" bash zsh powershell
             fi ;;
     esac
     return 0
@@ -2318,7 +2475,7 @@ _nekopull_show_arg() {
     while (( i <= $#argv )); do
         word=$argv[i]
         case $word in
-            --episode|--show|--episodes|--config) (( i += 2 )) ;;
+            --episode|--show|--episodes|--config|--log-file|--log-backups) (( i += 2 )) ;;
             -*) (( i++ )) ;;
             *) print -r -- $word; return ;;
         esac
@@ -2358,7 +2515,7 @@ _nekopull_shows() {
 _nekopull() {
     local cur=${words[CURRENT]} prev=${words[CURRENT-1]} cmd="" word i
     local -a opts ids
-    if [[ $prev == --config ]]; then
+    if [[ $prev == --config || $prev == --log-file ]]; then
         _files
         return
     fi
@@ -2392,14 +2549,14 @@ _nekopull() {
         compadd -- 30m 1h 6h 1d
         return
     fi
-    if [[ $prev == --limit ]]; then
+    if [[ $prev == --limit || $prev == --log-backups ]]; then
         return
     fi
     i=2
     while (( i < CURRENT )); do
         word=$words[i]
         case $word in
-            --config) (( i += 2 )) ;;
+            --config|--log-file|--log-backups) (( i += 2 )) ;;
             run|lookup|list|annotate|forget|daemon|verify|completion) cmd=$word; break ;;
             *) (( i++ )) ;;
         esac
@@ -2419,7 +2576,7 @@ _nekopull() {
         forget)
             _nekopull_shows ;;
         completion)
-            [[ $prev == bash || $prev == zsh ]] || compadd -- bash zsh ;;
+            [[ $prev == bash || $prev == zsh || $prev == powershell ]] || compadd -- bash zsh powershell ;;
     esac
 }
 
@@ -2430,9 +2587,215 @@ _nekopull "$@"
     )
 
 
+def _powershell_completion() -> str:
+    pwsh_names = ", ".join(repr(name) for name in _COMPLETIONS["commands"])
+    pwsh_globals = ", ".join(repr(flag) for flag in _COMPLETIONS["global"])
+    template = r"""# PowerShell completion for nekopull
+# nekopull completion powershell | Out-String | Invoke-Expression
+
+Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $tokens = @()
+    $elements = $commandAst.CommandElements
+    for ($i = 1; $i -lt $elements.Count; $i++) {
+        $el = $elements[$i]
+        if ($el.Extent.EndOffset -lt $cursorPosition -or ($el.Extent.EndOffset -eq $cursorPosition -and -not $wordToComplete)) {
+            $tokens += $el.Extent.Text
+        }
+    }
+    $prev = if ($tokens.Count -gt 0) { $tokens[$tokens.Count - 1] } else { '' }
+
+    function Get-NekopullConfig {
+        for ($i = 0; $i -lt $tokens.Count; $i++) {
+            $t = $tokens[$i]
+            if ($t -eq '--config' -and ($i + 1) -lt $tokens.Count) {
+                return $tokens[$i + 1]
+            }
+            if ($t -like '--config=*') {
+                return $t.Substring(9)
+            }
+        }
+        return $null
+    }
+
+    function Invoke-NekopullList([string[]]$ExtraArgs) {
+        $cfg = Get-NekopullConfig
+        if ($cfg) {
+            return (& nekopull --config $cfg list @ExtraArgs 2>$null)
+        }
+        return (& nekopull list @ExtraArgs 2>$null)
+    }
+
+    function Get-NekopullShowArg {
+        $i = 0
+        while ($i -lt $tokens.Count -and $tokens[$i] -ne 'forget') { $i++ }
+        $i++
+        while ($i -lt $tokens.Count) {
+            $w = $tokens[$i]
+            if ($w -in @('--episode', '--show', '--episodes', '--config', '--log-file', '--log-backups')) {
+                $i += 2
+                continue
+            }
+            if ($w -like '-*') {
+                $i++
+                continue
+            }
+            return $w
+        }
+        return $null
+    }
+
+    function Complete-NekopullFiles([string]$Prefix, [string]$EqPrefix) {
+        foreach ($res in [System.Management.Automation.CompletionCompleters]::CompleteFilename($Prefix)) {
+            if ($EqPrefix) {
+                [System.Management.Automation.CompletionResult]::new(
+                    "$EqPrefix$($res.CompletionText)",
+                    $res.ListItemText,
+                    'ParameterValue',
+                    $res.ToolTip
+                )
+            } else {
+                $res
+            }
+        }
+    }
+
+    function Complete-NekopullShows([string]$EqPrefix) {
+        foreach ($line in (Invoke-NekopullList @())) {
+            if (-not $line) { continue }
+            $parts = $line -split "`t", 3
+            $id = $parts[0]
+            if (-not $id) { continue }
+            $title = if ($parts.Count -gt 1) { $parts[1] } else { $id }
+            $text = "$EqPrefix$id"
+            if ($text -notlike "$wordToComplete*") { continue }
+            $label = if ($title -and $title -ne $id) { "$id -- $title" } else { $id }
+            $tip = if ($title) { $title } else { $id }
+            [System.Management.Automation.CompletionResult]::new($text, $label, 'ParameterValue', $tip)
+        }
+    }
+
+    function Complete-NekopullEpisodes([string]$EqPrefix) {
+        $show = Get-NekopullShowArg
+        if (-not $show) { return }
+        foreach ($ep in (Invoke-NekopullList @('--episodes', $show))) {
+            if (-not $ep) { continue }
+            $text = "$EqPrefix$ep"
+            if ($text -like "$wordToComplete*") {
+                [System.Management.Automation.CompletionResult]::new($text, $ep, 'ParameterValue', $ep)
+            }
+        }
+    }
+
+    function Complete-NekopullWords([string[]]$Candidates) {
+        foreach ($cand in $Candidates) {
+            if ($cand -like "$wordToComplete*") {
+                [System.Management.Automation.CompletionResult]::new($cand, $cand, 'ParameterValue', $cand)
+            }
+        }
+    }
+
+    if ($prev -eq '--config' -or $prev -eq '--log-file') {
+        return Complete-NekopullFiles $wordToComplete ''
+    }
+    if ($prev -eq '--log-backups') {
+        return
+    }
+    if ($wordToComplete -like '--config=*') {
+        return Complete-NekopullFiles $wordToComplete.Substring(9) '--config='
+    }
+    if ($wordToComplete -like '--log-file=*') {
+        return Complete-NekopullFiles $wordToComplete.Substring(11) '--log-file='
+    }
+    if ($wordToComplete -like '--log-backups=*') {
+        return
+    }
+    if ($wordToComplete -like '--show=*') {
+        return Complete-NekopullShows '--show='
+    }
+    if ($wordToComplete -like '--episodes=*') {
+        return Complete-NekopullShows '--episodes='
+    }
+    if ($wordToComplete -like '--episode=*') {
+        return Complete-NekopullEpisodes '--episode='
+    }
+    if ($wordToComplete -like '--interval=*') {
+        return Complete-NekopullWords @('--interval=30m', '--interval=1h', '--interval=6h', '--interval=1d')
+    }
+    if ($wordToComplete -like '--limit=*') {
+        return
+    }
+
+    $cmd = $null
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $w = $tokens[$i]
+        if ($w -in @('--config', '--log-file', '--log-backups')) { $i++; continue }
+        if ($w -match '^(run|lookup|list|annotate|forget|daemon|verify|completion)$') {
+            $cmd = $w
+            break
+        }
+    }
+
+    if (-not $cmd) {
+        if ($wordToComplete -like '-*') {
+            return Complete-NekopullWords @(@GLOBALS@)
+        }
+        return Complete-NekopullWords @(@NAMES@)
+    }
+
+    switch ($prev) {
+        '--show' { if ($cmd -eq 'run') { return Complete-NekopullShows '' } }
+        '--episodes' { if ($cmd -eq 'list') { return Complete-NekopullShows '' } }
+        '--episode' { if ($cmd -eq 'forget') { return Complete-NekopullEpisodes '' } }
+        '--interval' { if ($cmd -eq 'daemon') { return Complete-NekopullWords @('30m', '1h', '6h', '1d') } }
+        '--limit' { if ($cmd -eq 'lookup') { return } }
+    }
+
+    if ($wordToComplete -like '-*') {
+        $opts = @()
+        switch ($cmd) {
+@PWSH_CASES@
+        }
+        return Complete-NekopullWords $opts
+    }
+
+    switch ($cmd) {
+        'forget' { return Complete-NekopullShows '' }
+        'completion' {
+            if ($prev -notin @('bash', 'zsh', 'powershell')) {
+                return Complete-NekopullWords @('bash', 'zsh', 'powershell')
+            }
+        }
+    }
+}
+"""
+    return (
+        template.replace("@NAMES@", pwsh_names)
+        .replace("@GLOBALS@", pwsh_globals)
+        .replace("@PWSH_CASES@", _COMPLETION_PWSH_CASES)
+    )
+
+
 def command_completion(config: Config | None, options: argparse.Namespace) -> int:
-    sys.stdout.write(_bash_completion() if options.shell == "bash" else _zsh_completion())
+    if options.shell == "bash":
+        script = _bash_completion()
+    elif options.shell == "zsh":
+        script = _zsh_completion()
+    else:
+        script = _powershell_completion()
+    sys.stdout.write(script)
     return 0
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer: {value!r}") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2442,6 +2805,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="path to config.toml")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="write rotating logs to PATH (auto-enabled when running without a console)",
+    )
+    parser.add_argument(
+        "--log-backups",
+        type=_non_negative_int,
+        default=LOG_BACKUPS,
+        metavar="N",
+        help=f"number of rotated log files to keep (default {LOG_BACKUPS})",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run = subparsers.add_parser("run", help="poll every configured show")
@@ -2502,41 +2878,85 @@ def build_parser() -> argparse.ArgumentParser:
     completion = subparsers.add_parser(
         "completion", help="print a shell completion script"
     )
-    completion.add_argument("shell", choices=["bash", "zsh"])
+    completion.add_argument("shell", choices=["bash", "zsh", "powershell"])
     completion.set_defaults(func=command_completion)
     return parser
+
+
+def _configure_logging(
+    *,
+    verbose: bool,
+    log_file: Path | None,
+    log_backups: int,
+) -> logging.Handler | None:
+    level = logging.DEBUG if verbose else logging.INFO
+    handlers: list[logging.Handler] = []
+    file_handler: logging.Handler | None = None
+    if sys.stderr is not None:
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        handlers.append(stderr_handler)
+    target = (
+        log_file.expanduser()
+        if log_file is not None
+        else (_default_log_path() if sys.stderr is None else None)
+    )
+    if target is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            target,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=log_backups,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+        )
+        handlers.append(file_handler)
+    logging.basicConfig(level=level, handlers=handlers, force=True)
+    return file_handler
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     options = parser.parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if options.verbose else logging.INFO,
-        format="%(levelname)s %(message)s",
-        stream=sys.stderr,
-    )
-    migrate = options.command in {"run", "verify"} and not getattr(options, "dry_run", False)
-    # Resolve secrets only where they are used: `list`, `annotate` and a dry
-    # run only reach nekoBT's public endpoints and must not block on a locked
-    # keyring.
-    resolve = options.command in {"verify", "daemon"} or (
-        options.command == "run" and not getattr(options, "dry_run", False)
-    )
     try:
-        config = load_config(options.config, migrate=migrate, resolve=resolve)
-    except ConfigError as exc:
-        if options.command in {"lookup", "completion"}:
-            config = None  # neither needs a config file
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-    try:
-        return options.func(config, options)
-    except (ConfigError, NekobtError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        file_handler = _configure_logging(
+            verbose=options.verbose,
+            log_file=options.log_file,
+            log_backups=options.log_backups,
+        )
+    except OSError as exc:
+        if sys.stderr is not None:
+            print(f"error: cannot open log file: {exc}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
-        return 130
+    try:
+        migrate = options.command in {"run", "verify"} and not getattr(options, "dry_run", False)
+        # Resolve secrets only where they are used: `list`, `annotate` and a dry
+        # run only reach nekoBT's public endpoints and must not block on a locked
+        # keyring.
+        resolve = options.command in {"verify", "daemon"} or (
+            options.command == "run" and not getattr(options, "dry_run", False)
+        )
+        try:
+            config = load_config(options.config, migrate=migrate, resolve=resolve)
+        except ConfigError as exc:
+            if options.command in {"lookup", "completion"}:
+                config = None  # neither needs a config file
+            else:
+                LOG.error("%s", exc)
+                return 2
+        try:
+            return options.func(config, options)
+        except (ConfigError, NekobtError) as exc:
+            LOG.error("%s", exc)
+            return 2
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            file_handler.close()
 
 
 if __name__ == "__main__":

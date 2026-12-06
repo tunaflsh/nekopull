@@ -15,6 +15,10 @@ python3 -m venv .venv && .venv/bin/pip install .
 source .venv/bin/activate    # or use .venv/bin/nekopull
 ```
 
+On Windows, you can also download `nekopull-<version>-setup.exe` from
+GitHub Releases (no Python required; installs `nekopull.exe` and
+`nekopullw.exe`, with optional `PATH` and logon startup).
+
 ## Set up
 
 1. Find the id of a show:
@@ -25,7 +29,8 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
    ```
 
 2. Copy `config.example.toml` from the checkout to
-   `~/.config/nekopull/config.toml`, or write:
+   `~/.config/nekopull/config.toml` (on Windows, `%APPDATA%\nekopull\config.toml`),
+   or write:
 
    ```toml
    # apikey = "..."   # optional, see "Where credentials live"
@@ -68,14 +73,27 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
 
    A one-off poll is just `nekopull run`.
 
+   On Windows, the installer can register `nekopullw.exe daemon` to start at
+   logon automatically (no admin required). When installed via `pip`, launch
+   `pythonw -m nekopull daemon` at logon (for example via `shell:startup`, or an
+   elevated `schtasks` command):
+
+   ```powershell
+   schtasks /Create /TN nekopull /SC ONLOGON /TR "pythonw -m nekopull daemon" /F
+   ```
+
+   When running without a console (`nekopullw.exe` or `pythonw`), logs go
+   automatically to `%LOCALAPPDATA%\nekopull\nekopull.log` (rotated at 1 MB,
+   keeping 3 backups).
+
 ## Configuration
 
 Everything except `[[show]]` is optional.
 
 | key | default | meaning |
 | --- | --- | --- |
-| `apikey` | — | optional nekoBT API key; without it searches run anonymously and magnets are public. Moved to libsecret automatically when available |
-| `state_path` | `~/.local/state/nekopull/state.db` | where added releases are recorded |
+| `apikey` | — | optional nekoBT API key; without it searches run anonymously and magnets are public. Moved to libsecret / Windows Credential Manager automatically when available |
+| `state_path` | `~/.local/state/nekopull/state.db` (`%LOCALAPPDATA%\nekopull\state.db` on Windows) | where added releases are recorded |
 | `interval` | `1d` | time between daemon polls, e.g. `30m`, `6h`, `1d` |
 
 ### `[[show]]`
@@ -179,21 +197,23 @@ register it in `CLIENTS`; nothing else changes.
 
 ### Where credentials live
 
-If `secret-tool` (libsecret) is installed, the first `run` or `verify` moves
-every credential it finds into the Secret Service and leaves the stub behind:
+If `secret-tool` (libsecret on Linux) is installed, or on Windows via Windows
+Credential Manager, the first `run` or `verify` moves every credential it finds
+into the OS secret store and leaves a `"keyring"` stub behind:
 
 ```toml
-apikey = "libsecret"
+apikey = "keyring"
 
 [client]
-username = "libsecret"
-password = "libsecret"
+username = "keyring"
+password = "keyring"
 ```
 
-Entries are stored as `service nekopull username <name>`, where `<name>` is
-`apikey`, `client-username` or `client-password`. From then on the values are
-read back at start-up, so `config.toml` holds no secrets. Without libsecret the
-values stay in the file and are used as is; `--dry-run` never rewrites anything.
+Entries are stored as `service nekopull username <name>` in libsecret, or
+`nekopull/<name>` in Windows Credential Manager, where `<name>` is `apikey`,
+`client-username` or `client-password`. From then on the values are read back at
+start-up, so `config.toml` holds no secrets. Without a secret store the values
+stay in the file and are used as is; `--dry-run` never rewrites anything.
 
 Only the commands that need the secrets read them: `run` (not a dry run),
 `verify` and `daemon`. `list`, `annotate` and `--dry-run` work with a locked
@@ -216,7 +236,7 @@ back in the file and it will be stored again.
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
 | `nekopull forget MEDIA_ID [--episode S03E09]` | drop recorded state so the next poll offers an episode again |
 | `nekopull verify` | check the API key, nekoBT and the client |
-| `nekopull completion bash\|zsh` | print a shell completion script |
+| `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
 
 `forget` only touches nekopull's own state. The torrent stays in the client, so
 a forgotten episode comes back as `torrent-duplicate` unless you remove it
@@ -224,7 +244,9 @@ there too. It always clears the show's last-poll time, so the next run reads the
 catalogue again; `--episode` only narrows which episode records are removed.
 
 Pass `-v` / `--verbose` before a command for debug logging (state path,
-paging, title-fallback parsing, filter rejections and candidate ranking).
+paging, title-fallback parsing, filter rejections and candidate ranking), or
+`--log-file PATH` (with optional `--log-backups N`, default `3`) to also write
+timestamped rotating logs to a file.
 
 ### Shell completion
 
@@ -239,8 +261,13 @@ nekopull completion zsh > ~/.zfunc/_nekopull
 echo 'fpath+=(~/.zfunc)' >> ~/.zshrc
 ```
 
-Subcommands and their options complete, `--config` completes file paths,
-`completion` offers `bash`/`zsh`, and `forget`/`--show` complete the configured
+```powershell
+# PowerShell: add to $PROFILE
+Add-Content $PROFILE 'nekopull completion powershell | Out-String | Invoke-Expression'
+```
+
+Subcommands and their options complete, `--config` and `--log-file` complete file paths,
+`completion` offers `bash`/`zsh`/`powershell`, and `forget`/`--show` complete the configured
 media ids. `--episode` completes the episodes already recorded for the show
 named earlier on the line, in both `--episode S03E09` and `--episode=S03E09`
 forms; `daemon --interval` offers `30m`/`1h`/`6h`/`1d`. In zsh each id is shown
