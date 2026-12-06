@@ -2858,6 +2858,77 @@ class ShowManagementTest(unittest.TestCase):
             parsed = nekopull.tomllib.loads(path.read_text(encoding="utf-8"))
             self.assertNotIn("show", parsed)
 
+    def test_cli_edit_multiple_ids_and_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "keyring"\n\n'
+                '[[show]]\nmedia_id = "s1"\n\n'
+                '[[show]]\nmedia_id = "s2"\ntitle = "Existing"\n\n'
+                '[[show]]\nmedia_id = "s3"\nlevels = [0]\n',
+            )
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = nekopull.main([
+                    "--config", str(path),
+                    "edit", "S1", "s3", "s1",
+                    "--codec", "h265",
+                ])
+            self.assertEqual(code, 0)
+            cfg = load_config(path, migrate=False, resolve=False)
+            self.assertEqual(cfg.shows[0].codecs, ["h265"])
+            self.assertIsNone(cfg.shows[1].codecs)
+            self.assertEqual(cfg.shows[2].codecs, ["h265"])
+
+            titles = {"s1": "First Show", "s2": "Second Show", "s3": "Third Show"}
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    mock.patch("nekopull.media_title", side_effect=lambda _k, mid: titles[mid]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    nekopull.main(["--config", str(path), "edit", "--all", "--fetch-title"]),
+                    0,
+                )
+            cfg2 = load_config(path, migrate=False, resolve=False)
+            self.assertEqual([s.title for s in cfg2.shows], ["First Show", "Second Show", "Third Show"])
+
+            # --dry-run leaves disk untouched
+            before = path.read_text(encoding="utf-8")
+            with mock.patch("nekopull.media_title", return_value="Changed"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    nekopull.main(["--config", str(path), "edit", "--all", "--fetch-title", "--dry-run"]),
+                    0,
+                )
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+            # Partial lookup failure updates remaining shows and returns 1
+            def partial(_k, mid):
+                if mid == "s2":
+                    raise nekopull.NekobtError("temporary failure")
+                return f"Updated {mid}"
+
+            with mock.patch("nekopull.media_title", side_effect=partial), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    nekopull.main(["--config", str(path), "edit", "--all", "--fetch-title"]),
+                    1,
+                )
+            cfg3 = load_config(path, migrate=False, resolve=False)
+            self.assertEqual([s.title for s in cfg3.shows], ["Updated s1", "Second Show", "Updated s3"])
+
+            # Error rejections leave disk untouched
+            before_err = path.read_text(encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "--codec", "av1"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1", "--all", "--codec", "av1"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1", "s2", "--title", "Same"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1", "missing", "--codec", "av1"]), 2)
+                empty_path = Path(tmp) / "empty.toml"
+                empty_path.write_text('apikey = "k"\n', encoding="utf-8")
+                self.assertEqual(nekopull.main(["--config", str(empty_path), "edit", "--all", "--fetch-title"]), 2)
+            self.assertEqual(path.read_text(encoding="utf-8"), before_err)
+
 
 if __name__ == "__main__":
     unittest.main()

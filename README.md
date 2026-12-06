@@ -248,7 +248,7 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
 | `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (`--title`, `--fetch-title`, `--begin`, `--levels`, `--codec`, `--type`, `--resolutions`, `--groups`, `--audio`, `--subs`, `--batch`/`--no-batch`, `--private-magnet`/`--no-private-magnet`, `--hardsub`/`--no-hardsub`, `--mtl`/`--no-mtl`, `--otl`/`--no-otl`, `--subdir`, `--dry-run`) |
-| `nekopull edit MEDIA_ID [OPTIONS]` | update a configured `[[show]]` entry (`--unset KEY` removes keys back to defaults; same options as `add`) |
+| `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--all --fetch-title` populates every `title` in one write; `--unset KEY` removes keys back to defaults; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
 | `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT and the client |

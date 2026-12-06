@@ -2657,6 +2657,7 @@ def _apply_show_options(
     raw: dict,
     *,
     allow_unset: bool,
+    fetched_title: str | None = None,
 ) -> bool:
     if options.title is not None and options.fetch_title:
         raise ConfigError("cannot use both --title and --fetch-title")
@@ -2674,12 +2675,15 @@ def _apply_show_options(
         else:
             changed = entry.pop("title", None) is not None or changed
     elif options.fetch_title:
-        raw_key = raw.get("apikey", "")
-        apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
-        fetched = media_title(apikey, entry["media_id"])
-        if not fetched:
-            raise ConfigError(f"no title found for {entry['media_id']}")
-        pending_sets["title"] = fetched
+        if fetched_title is not None:
+            pending_sets["title"] = fetched_title
+        else:
+            raw_key = raw.get("apikey", "")
+            apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
+            fetched = media_title(apikey, entry["media_id"])
+            if not fetched:
+                raise ConfigError(f"no title found for {entry['media_id']}")
+            pending_sets["title"] = fetched
 
     if options.begin is not None:
         text = options.begin.strip()
@@ -2804,21 +2808,13 @@ def command_remove(config: Config | None, options: argparse.Namespace) -> int:
 
 def command_edit(config: Config | None, options: argparse.Namespace) -> int:
     path = Path(options.config).expanduser()
-    raw, _ = _load_raw_config(path, create=False)
-    shows = list(raw.get("show", []))
-    target_lower = options.media_id.strip().lower()
-    index = next(
-        (
-            i
-            for i, entry in enumerate(shows)
-            if isinstance(entry, dict) and str(entry.get("media_id", "")).lower() == target_lower
-        ),
-        None,
-    )
-    if index is None:
-        raise ConfigError(f"{path}: show {options.media_id!r} is not configured")
+    all_shows = bool(getattr(options, "all_shows", False))
+    show_ids = list(getattr(options, "shows", None) or [])
+    if all_shows and show_ids:
+        raise ConfigError("cannot combine --all with specific show ids")
+    if not all_shows and not show_ids:
+        raise ConfigError("specify one or more show ids or --all")
 
-    entry = dict(shows[index])
     had_mutation = any(
         getattr(options, attr, None) is not None
         for attr in (
@@ -2842,26 +2838,83 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
     ) or bool(options.fetch_title)
     if not had_mutation:
         raise ConfigError("nothing to change: specify at least one option or --unset")
+    if options.title is not None and options.fetch_title:
+        raise ConfigError("cannot use both --title and --fetch-title")
 
-    changed = _apply_show_options(entry, options, raw, allow_unset=True)
-    shows[index] = entry
+    raw, _ = _load_raw_config(path, create=False)
+    shows = list(raw.get("show", []))
+    if all_shows:
+        if not shows:
+            raise ConfigError(f"{path}: no [[show]] entries")
+        indices = list(range(len(shows)))
+    else:
+        by_lower = {
+            str(entry.get("media_id", "")).lower(): i
+            for i, entry in enumerate(shows)
+            if isinstance(entry, dict) and entry.get("media_id")
+        }
+        indices: list[int] = []
+        seen_lower: set[str] = set()
+        for raw_id in show_ids:
+            key = raw_id.strip().lower()
+            if key not in by_lower:
+                raise ConfigError(f"{path}: show {raw_id!r} is not configured")
+            if key not in seen_lower:
+                seen_lower.add(key)
+                indices.append(by_lower[key])
+
+    if len(indices) > 1 and options.title is not None and options.title.strip():
+        raise ConfigError("cannot set a single --title across multiple shows; use --fetch-title")
+
+    raw_key = raw.get("apikey", "")
+    apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
+    any_changed = False
+    failed = 0
+    messages: list[str] = []
+    verb = "would update" if options.dry_run else "updated"
+
+    for index in indices:
+        entry = dict(shows[index])
+        fetched_title: str | None = None
+        if options.fetch_title and len(indices) > 1:
+            try:
+                fetched_title = media_title(apikey, entry["media_id"])
+            except NekobtError as exc:
+                failed += 1
+                LOG.warning("%s: %s", entry["media_id"], exc)
+                continue
+            if not fetched_title:
+                failed += 1
+                LOG.warning("%s: no title found", entry["media_id"])
+                continue
+        changed = _apply_show_options(
+            entry,
+            options,
+            raw,
+            allow_unset=True,
+            fetched_title=fetched_title,
+        )
+        shows[index] = entry
+        if changed:
+            any_changed = True
+            label = f"{entry['media_id']} ({entry['title']})" if "title" in entry else entry["media_id"]
+            messages.append(f"{verb} {label}")
+        else:
+            messages.append(f"{entry['media_id']}: no changes")
+
     raw["show"] = shows
     _parse_config_dict(raw, path, allow_empty_shows=True)
 
-    if changed and not options.dry_run:
+    if any_changed and not options.dry_run:
         try:
             _atomic_write_text(path, _dump_config_toml(raw))
         except OSError as exc:
             print(f"error: cannot write {path}: {exc}", file=sys.stderr)
             return 2
 
-    if not changed:
-        print(f"{entry['media_id']}: no changes")
-    else:
-        verb = "would update" if options.dry_run else "updated"
-        label = f"{entry['media_id']} ({entry['title']})" if "title" in entry else entry["media_id"]
-        print(f"{verb} {label}")
-    return 0
+    for line in messages:
+        print(line)
+    return 1 if failed else 0
 
 
 def command_verify(config: Config) -> int:
@@ -2934,7 +2987,7 @@ _COMPLETIONS = {
         "list": ["--episodes"],
         "add": [*_SHOW_OPTION_FLAGS],
         "remove": ["--forget", "--dry-run"],
-        "edit": [*_SHOW_OPTION_FLAGS, "--unset"],
+        "edit": [*_SHOW_OPTION_FLAGS, "--all", "--unset"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
         "verify": [],
@@ -3703,8 +3756,11 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument("--dry-run", action="store_true", help="report without changing config or state")
     remove.set_defaults(func=command_remove)
 
-    edit = subparsers.add_parser("edit", help="update a configured show's title or overrides")
-    edit.add_argument("media_id", metavar="MEDIA_ID", help="show id to update")
+    edit = subparsers.add_parser("edit", help="update configured show(s)' title or overrides")
+    edit.add_argument("shows", nargs="*", metavar="MEDIA_ID", help="show id(s) to update")
+    edit.add_argument(
+        "--all", dest="all_shows", action="store_true", help="update every configured show"
+    )
     _add_show_option_args(edit)
     edit.add_argument(
         "--unset",
