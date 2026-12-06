@@ -53,7 +53,7 @@ STATE_PATH = Path(
         "NEKOPULL_STATE",
         Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nekopull/state.db",
     )
-)
+).expanduser()
 
 # --- release title parsing -------------------------------------------------
 
@@ -1071,7 +1071,7 @@ def load_config(
 
     # Default to the XDG state directory, not next to the config: the state is
     # not portable between machines and must survive a reboot.
-    state_path = Path(raw.get("state_path", STATE_PATH))
+    state_path = Path(raw.get("state_path", STATE_PATH)).expanduser()
     return Config(
         apikey,
         apikey_source,
@@ -1655,6 +1655,9 @@ def command_run(config: Config, options: argparse.Namespace) -> int:
     return _run_once(config, dry_run=options.dry_run, only=options.show)
 
 
+_RELOAD_DEBOUNCE = 5.0
+
+
 def command_daemon(config: Config, options: argparse.Namespace) -> int:
     """Poll on an interval, watching the config file for changes."""
     # main already resolved these; seed the cache so the first poll does not
@@ -1677,17 +1680,19 @@ def command_daemon(config: Config, options: argparse.Namespace) -> int:
     )
     stamp = _config_mtime(path)
     next_poll = 0.0
-    first = True
+    reload_before_poll = False
+    pending_reload: float | None = None
     while True:
         now = time.monotonic()
         if now >= next_poll:
-            if first:
-                first = False
-            else:
+            if reload_before_poll:
+                stamp = _config_mtime(path)
                 try:
                     config = load_config(path, migrate=False, cache=secrets)
                 except ConfigError as exc:
                     LOG.error("config reload failed (%s); keeping the previous one", exc)
+            reload_before_poll = True
+            pending_reload = None
             interval = _daemon_interval(config, options)
             try:
                 _run_once(config, dry_run=options.dry_run)
@@ -1696,21 +1701,29 @@ def command_daemon(config: Config, options: argparse.Namespace) -> int:
             except Exception:  # a bad run must not kill the daemon
                 LOG.exception("run failed, will retry next interval")
             next_poll = time.monotonic() + interval
-            stamp = _config_mtime(path)
-        elif (current := _config_mtime(path)) != stamp:
-            stamp = current
-            try:
-                config = load_config(path, migrate=False, cache=secrets)
-            except ConfigError as exc:
-                LOG.error("config reload failed (%s); keeping the previous one", exc)
-            else:
-                LOG.info(
-                    "config changed; reloaded, polling now (every %ss, state %s)",
-                    _daemon_interval(config, options),
-                    config.state_path,
-                )
-                next_poll = 0.0
-        time.sleep(max(0.0, min(1.0, next_poll - time.monotonic())))
+        else:
+            current = _config_mtime(path)
+            if current != stamp:
+                stamp = current
+                pending_reload = now + _RELOAD_DEBOUNCE
+                LOG.debug("config change detected; reloading in %.0fs", _RELOAD_DEBOUNCE)
+            if pending_reload is not None and now >= pending_reload:
+                pending_reload = None
+                try:
+                    config = load_config(path, migrate=False, cache=secrets)
+                except ConfigError as exc:
+                    LOG.error("config reload failed (%s); keeping the previous one", exc)
+                else:
+                    LOG.info(
+                        "config changed; reloaded, polling now (every %ss, state %s)",
+                        _daemon_interval(config, options),
+                        config.state_path,
+                    )
+                    reload_before_poll = False
+                    next_poll = 0.0
+                    continue
+        wake = next_poll if pending_reload is None else min(next_poll, pending_reload)
+        time.sleep(max(0.0, min(1.0, wake - time.monotonic())))
 
 
 def _now_ms() -> int:

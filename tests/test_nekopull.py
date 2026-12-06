@@ -1813,6 +1813,45 @@ class CliTest(unittest.TestCase):
                     nekopull.command_daemon(config, options)
             self.assertEqual(run.call_count, 1)
 
+    def test_state_path_expands_tilde(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\nstate_path = "~/custom/state.db"\n\n[[show]]\nmedia_id = "s1"\n',
+            )
+            config = load_config(path, migrate=False)
+            self.assertEqual(config.state_path, Path.home() / "custom/state.db")
+
+    def test_daemon_debounces_rapid_config_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
+            config = load_config(path, migrate=False)
+            options = SimpleNamespace(interval="1h", dry_run=False, config=path)
+            now = [0.0]
+
+            def fake_mtime(_path):
+                if now[0] < 1.0:
+                    return 100.0
+                if now[0] < 3.0:
+                    return 101.0
+                return 102.0
+
+            def fake_sleep(seconds):
+                if run.call_count >= 2:
+                    raise KeyboardInterrupt
+                now[0] += seconds
+
+            with mock.patch("nekopull.time.monotonic", side_effect=lambda: now[0]), \
+                    mock.patch("nekopull.time.sleep", side_effect=fake_sleep), \
+                    mock.patch("nekopull._config_mtime", side_effect=fake_mtime), \
+                    mock.patch("nekopull.load_config", return_value=config) as reload_cfg, \
+                    mock.patch("nekopull._run_once") as run:
+                with self.assertRaises(KeyboardInterrupt):
+                    nekopull.command_daemon(config, options)
+            self.assertEqual(reload_cfg.call_count, 1)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(now[0], 8.0)
+
     def test_secret_tool_detection(self):
         with mock.patch("nekopull.shutil.which", return_value="/usr/bin/secret-tool"):
             self.assertTrue(nekopull.secret_tool_available())
