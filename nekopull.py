@@ -33,6 +33,8 @@ __version__ = "0.4.1"
 LOG = logging.getLogger("nekopull")
 
 JSON_SEARCH_URL = "https://nekobt.to/api/v1/torrents/search"
+MEDIA_URL = "https://nekobt.to/media"
+TORRENT_URL = "https://nekobt.to/torrents"
 
 # A safety net, not a real limit: a long show with many groups can need a few
 # dozen pages. With a poll marker a normal poll fetches one.
@@ -89,6 +91,8 @@ class Release:
     hardsub: bool = False
     mtl: bool = False
     otl: bool = False
+    episode_source: str = ""
+    url: str = ""
 
     @property
     def episode_key(self) -> tuple[int, int]:
@@ -254,9 +258,13 @@ def release_from_item(
     aired_pairs = [pair for pair, entry in by_pair.items() if _aired(entry, now)]
     latest_aired = max(aired_pairs) if aired_pairs else None
 
+    torrent_id = item.get("id")
+    url = f"{TORRENT_URL}/{torrent_id}" if torrent_id is not None and str(torrent_id) else ""
+    infohash = str(item.get("infohash") or "").lower()
+    raw_episode_ids = item.get("media_episode_ids") or []
     mapped = [
         episodes[str(episode_id)]
-        for episode_id in item.get("media_episode_ids") or []
+        for episode_id in raw_episode_ids
         if str(episode_id) in episodes
     ]
     absolute = None
@@ -266,16 +274,26 @@ def release_from_item(
         episode = int(mapped[0].get("episode") or 0)
         absolute = int(mapped[0].get("absolute") or 0) or None
         aired = _aired(mapped[0], now)
+        episode_source = "mapped"
     elif mapped:
         # Several episodes means a pack; track it per season rather than per episode.
         season = min(int(entry.get("season") or 0) for entry in mapped)
         episode = 0
+        episode_source = "pack"
     else:
-        season, episode, _ = parse_episode(clean)
-        if season == 0 and episode > 0:
-            absolute = episode
-        was_absolute = season == 0 and episode > 0
-        season, episode = _normalise_fallback(season, episode, episodes)
+        if raw_episode_ids:
+            LOG.debug(
+                "torrent %s (%s): episode ids %s not in media map",
+                infohash[:8],
+                title,
+                raw_episode_ids,
+            )
+        raw_season, raw_episode, _ = parse_episode(clean)
+        if raw_season == 0 and raw_episode > 0:
+            absolute = raw_episode
+        was_absolute = raw_season == 0 and raw_episode > 0
+        season, episode = _normalise_fallback(raw_season, raw_episode, episodes)
+        episode_source = "title" if episode > 0 else ""
         entry = by_pair.get((season, episode))
         if entry is not None:
             aired = _aired(entry, now)
@@ -284,13 +302,23 @@ def release_from_item(
         else:
             # unmapped title episode: accept it only if the site has aired that far
             aired = latest_aired is None or (season, episode) <= latest_aired
+        LOG.debug(
+            "unmapped torrent %s (%s): title S%02dE%02d -> S%02dE%02d, aired=%s%s",
+            infohash[:8],
+            title,
+            raw_season,
+            raw_episode,
+            season,
+            episode,
+            aired,
+            f" {url}" if url else "",
+        )
 
     magnet = str(
         (item.get("private_magnet") if private_magnet else item.get("magnet"))
         or item.get("magnet")
         or ""
     )
-    infohash = str(item.get("infohash") or "").lower()
 
     return Release(
         title=title,
@@ -314,6 +342,8 @@ def release_from_item(
         hardsub=bool(item.get("hardsub")),
         mtl=bool(item.get("mtl")),
         otl=bool(item.get("otl")),
+        episode_source=episode_source,
+        url=url,
     )
 
 
@@ -459,10 +489,18 @@ def _fetch(
             private_magnet=private_magnet,
         )
         releases.extend(page)
+        LOG.debug("%s: page offset=%d returned %d release(s)", media_id, offset, len(page))
         if len(page) < page_limit:
             break
         stamps = [release.uploaded_at for release in page if release.uploaded_at]
         if since is not None and stamps and min(stamps) < since:
+            LOG.debug(
+                "%s: stopping paging at offset=%d (oldest upload %d < since %d)",
+                media_id,
+                offset,
+                min(stamps),
+                since,
+            )
             break
         offset += page_limit
     else:
@@ -501,6 +539,7 @@ def _fetch_page(
         params["video_type"] = ",".join(str(index) for index in type_ids)
 
     url = f"{JSON_SEARCH_URL}?{urllib.parse.urlencode(params)}"
+    LOG.debug("%s: GET %s", media_id, url)
     payload = http_get(url, headers=_auth(apikey))
     try:
         answer = json.loads(payload)
@@ -1155,8 +1194,11 @@ class State:
             self._connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        creating = not path.exists()
         self._connection = sqlite3.connect(path)
         self._connection.executescript(_SCHEMA)
+        if creating:
+            LOG.info("creating state database at %s", path)
 
     def close(self) -> None:
         self._connection.close()
@@ -1378,42 +1420,49 @@ def make_client(config: ClientConfig) -> TorrentClient:
 # --- selection -------------------------------------------------------------
 
 
-def passes_filters(
+def _rejection_reason(
     release: Release, settings: Defaults, begin: tuple[int, int] | int | None = None
-) -> bool:
+) -> str | None:
+    """Return the first filter reason rejecting ``release``, or None when accepted."""
     if not release.aired:
-        return False
+        return "not aired"
     if not settings.allow_batch and release.batch:
-        return False
+        return "batch disabled"
     if settings.resolutions and release.resolution not in settings.resolutions:
-        return False
+        return f"resolution {release.resolution!r} not in {settings.resolutions}"
     if begin is not None:
         if isinstance(begin, tuple):
             if release.episode_key < begin:
-                return False
+                return f"before begin {begin}"
         elif release.absolute is not None and release.absolute < begin:
-            return False
+            return f"before begin {begin}"
     if settings.levels and release.level not in settings.levels:
-        return False
+        return f"level {release.level!r} not in {settings.levels}"
     if settings.codecs and release.codec not in settings.codecs:
-        return False
+        return f"codec {release.codec!r} not in {settings.codecs}"
     if settings.video_types and release.video_type not in settings.video_types:
-        return False
+        return f"type {release.video_type!r} not in {settings.video_types}"
     if settings.audio and not all(
         _language_matches(release.audio_lang, want) for want in settings.audio
     ):
-        return False
+        return f"audio {sorted(release.audio_lang)} missing {settings.audio}"
     if settings.subs and not any(
         _language_matches(release.sub_lang, want)
         or _language_matches(release.fsub_lang, want)
         for want in settings.subs
     ):
-        return False
+        return f"subs {sorted(release.sub_lang | release.fsub_lang)} missing {settings.subs}"
     for toggle in ("hardsub", "mtl", "otl"):
         wanted = getattr(settings, toggle)
         if wanted is not None and getattr(release, toggle) != wanted:
-            return False
-    return True
+            return f"{toggle}={getattr(release, toggle)} != {wanted}"
+    return None
+
+
+def passes_filters(
+    release: Release, settings: Defaults, begin: tuple[int, int] | int | None = None
+) -> bool:
+    return _rejection_reason(release, settings, begin) is None
 
 
 def _preference(value: str | None, order: list) -> int:
@@ -1453,23 +1502,85 @@ def select(
     begin: tuple[int, int] | int | None = None,
 ) -> list[Release]:
     """Pick at most one release per episode, best-first, skipping known ones."""
+    prefix = media_id or "select"
     candidates: dict[tuple[int, int], list[Release]] = {}
     for release in releases:
         if not release.infohash:
+            LOG.debug("%s: skipped %s: missing infohash", prefix, release.title)
             continue
         if release.episode <= 0 and not (release.batch and settings.allow_batch):
+            LOG.debug(
+                "%s: skipped %s (%s): no episode number (S%02dE%02d, batch=%s)",
+                prefix,
+                release.infohash[:8],
+                release.title,
+                release.season,
+                release.episode,
+                release.batch,
+            )
             continue
-        if not passes_filters(release, settings, begin):
+        reason = _rejection_reason(release, settings, begin)
+        if reason is not None:
+            LOG.debug(
+                "%s: rejected S%02dE%02d %s (%s): %s%s",
+                prefix,
+                release.season,
+                release.episode,
+                release.infohash[:8],
+                release.title,
+                reason,
+                f" {release.url}" if release.url else "",
+            )
             continue
         candidates.setdefault(release.episode_key, []).append(release)
 
     chosen: list[Release] = []
     for key in sorted(candidates):
+        group = candidates[key]
         if state is not None and media_id and state.has_episode(media_id, key[0], key[1]):
+            LOG.debug(
+                "%s: skipped S%02dE%02d (%d candidate(s)): episode already in state",
+                prefix,
+                key[0],
+                key[1],
+                len(group),
+            )
             continue
-        best = min(candidates[key], key=lambda release: rank(release, settings))
+        best = min(group, key=lambda release: rank(release, settings))
         if state is not None and state.has_release(best.infohash):
+            LOG.debug(
+                "%s: skipped S%02dE%02d %s: infohash already in state",
+                prefix,
+                key[0],
+                key[1],
+                best.infohash[:8],
+            )
             continue
+        LOG.debug(
+            "%s: picked S%02dE%02d (%s) from %d candidate(s): %s rank=%s %s%s",
+            prefix,
+            key[0],
+            key[1],
+            best.episode_source or "unknown",
+            len(group),
+            best.infohash[:8],
+            rank(best, settings),
+            best.title,
+            f" {best.url}" if best.url else "",
+        )
+        if len(group) > 1:
+            for candidate in group:
+                if candidate is not best:
+                    LOG.debug(
+                        "%s:   not picked S%02dE%02d: %s rank=%s %s%s",
+                        prefix,
+                        key[0],
+                        key[1],
+                        candidate.infohash[:8],
+                        rank(candidate, settings),
+                        candidate.title,
+                        f" {candidate.url}" if candidate.url else "",
+                    )
         chosen.append(best)
     return chosen
 
@@ -1496,9 +1607,10 @@ def command_daemon(config: Config, options: argparse.Namespace) -> int:
     path = Path(options.config)
     interval = _daemon_interval(config, options)
     LOG.info(
-        "holding credentials in memory; polling every %ss, watching %s",
+        "holding credentials in memory; polling every %ss, watching %s, state %s",
         interval,
         path,
+        config.state_path,
     )
     stamp = _config_mtime(path)
     next_poll = 0.0
@@ -1530,8 +1642,9 @@ def command_daemon(config: Config, options: argparse.Namespace) -> int:
                 LOG.error("config reload failed (%s); keeping the previous one", exc)
             else:
                 LOG.info(
-                    "config changed; reloaded, polling now (every %ss)",
+                    "config changed; reloaded, polling now (every %ss, state %s)",
                     _daemon_interval(config, options),
+                    config.state_path,
                 )
                 next_poll = 0.0
         time.sleep(max(0.0, min(1.0, next_poll - time.monotonic())))
@@ -1567,6 +1680,7 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
     selected = _select_shows(config, only)
     failures = 0
     added = 0
+    LOG.debug("using state %s", config.state_path)
     with State(config.state_path) as state:
         client = None if dry_run else make_client(config.client)
         for show in selected:
@@ -1574,6 +1688,12 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
             label = show.media_id
             started = _now_ms()
             handed_over = True
+            since = state.last_poll(show.media_id)
+            LOG.debug(
+                "%s: fetching releases (since=%s)",
+                show.media_id,
+                since if since is not None else "never",
+            )
             try:
                 releases, feed_title = fetch_feed(
                     config.apikey,
@@ -1583,28 +1703,48 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                     video_types=settings.video_types,
                     allow_batch=settings.allow_batch,
                     private_magnet=settings.private_magnet,
-                    since=state.last_poll(show.media_id),
+                    since=since,
                 )
             except NekobtError as exc:
                 LOG.error("%s: %s", label, exc)
                 failures += 1
                 continue
-            label = feed_title or show.media_id
-            if not dry_run and feed_title:
+            assert feed_title is not None
+            label = feed_title
+            log_label = f"{feed_title} ({show.media_id})"
+            show_url = f"{MEDIA_URL}/{urllib.parse.quote(show.media_id)}"
+            if not dry_run:
                 state.record_media(show.media_id, feed_title)
             picks = select(
                 releases, settings, media_id=show.media_id, state=state, begin=show.begin
             )
-            LOG.info("%s: %d releases, %d new episode(s)", label, len(releases), len(picks))
+            LOG.info(
+                "%s: %d releases, %d new episode(s) %s",
+                log_label,
+                len(releases),
+                len(picks),
+                show_url,
+            )
             for release in picks:
-                description = (
-                    f"{label} S{release.season:02d}E{release.episode:02d}"
-                    f" [{release.resolution or '?'}"
-                    f"{', L' + str(release.level) if release.level is not None else ''}]"
-                    f" {release.title[:70]}"
+                source = (
+                    " (from title)"
+                    if release.episode_source == "title"
+                    else " (pack)"
+                    if release.episode_source == "pack"
+                    else ""
                 )
+                meta = [release.resolution or "?"]
+                if release.level is not None:
+                    meta.append(f"L{release.level}")
+                if release.infohash:
+                    meta.append(release.infohash[:8])
+                description = (
+                    f"{log_label} S{release.season:02d}E{release.episode:02d}{source}"
+                    f" [{', '.join(meta)}] {release.title}"
+                )
+                suffix = f" {release.url}" if release.url else ""
                 if dry_run:
-                    LOG.info("[dry-run] would add %s", description)
+                    LOG.info("[dry-run] would add %s%s", description, suffix)
                     added += 1
                     continue
                 assert client is not None
@@ -1615,14 +1755,22 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                     failures += 1
                     handed_over = False
                     break
-                LOG.info("%s (%s)", description, result)
+                LOG.info("%s (%s)%s", description, result, suffix)
                 if result == "added":
                     added += 1
                 state.record(show.media_id, release)
+                LOG.debug(
+                    "%s: recorded S%02dE%02d (%s) in state",
+                    show.media_id,
+                    release.season,
+                    release.episode,
+                    release.infohash[:8],
+                )
             if handed_over and not dry_run:
                 # Only a poll that handed everything over may move the marker;
                 # otherwise a failed add would fall behind it and never retry.
                 state.mark_polled(show.media_id, started)
+                LOG.debug("%s: marked polled at %d", show.media_id, started)
     LOG.info("done: %d added, %d failure(s)", added, failures)
     return 1 if failures else 0
 

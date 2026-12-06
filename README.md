@@ -213,6 +213,9 @@ a forgotten episode comes back as `torrent-duplicate` unless you remove it
 there too. It always clears the show's last-poll time, so the next run reads the whole
 catalogue again; `--episode` only narrows which episode records are removed.
 
+Pass `-v` / `--verbose` before a command for debug logging (state path,
+paging, title-fallback parsing, filter rejections and candidate ranking).
+
 ### Shell completion
 
 ```sh

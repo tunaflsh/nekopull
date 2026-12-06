@@ -193,6 +193,19 @@ class ReleaseParsingTest(unittest.TestCase):
     def test_anonymous_release_has_no_group(self):
         self.assertIsNone(release_from_item(dict(ITEM, groups=[]), EPISODES).group)
 
+    def test_episode_source_tracks_how_episode_was_resolved(self):
+        mapped = release_from_item(ITEM, EPISODES)
+        self.assertEqual(mapped.episode_source, "mapped")
+        self.assertEqual(mapped.url, "https://nekobt.to/torrents/15262011588621")
+        without_id = release_from_item({k: v for k, v in ITEM.items() if k != "id"}, EPISODES)
+        self.assertEqual(without_id.url, "")
+        pack = dict(ITEM, media_episode_ids=["546146", "546147"], batch=True)
+        self.assertEqual(release_from_item(pack, EPISODES).episode_source, "pack")
+        orphan = dict(ITEM, media_episode_ids=[], title="Show S02E03 1080p")
+        self.assertEqual(release_from_item(orphan, EPISODES).episode_source, "title")
+        unnumbered = dict(ITEM, media_episode_ids=[], title="Show 1080p")
+        self.assertEqual(release_from_item(unnumbered, EPISODES).episode_source, "")
+
 
 class FilterTest(unittest.TestCase):
     def setUp(self):
@@ -347,6 +360,51 @@ class SelectTest(unittest.TestCase):
             self.assertTrue(reopened.has_episode("s1", 3, 7))
             reopened.close()
             state.close()
+
+    def test_select_logs_rejections_skips_and_candidates(self):
+        settings = Defaults(resolutions=["1080p"], levels=[3])
+        with tempfile.TemporaryDirectory() as tmp:
+            with State(Path(tmp) / "state.db") as state:
+                state.record("s1", make_release(season=1, episode=1, infohash="aaaa1111"))
+                releases = [
+                    make_release(episode=1, level=3, infohash="bbbb2222", title="Ep1 new"),
+                    make_release(
+                        episode=2,
+                        level=0,
+                        infohash="cccc3333",
+                        title="Ep2 wrong level",
+                        url="https://nekobt.to/torrents/99",
+                    ),
+                    make_release(
+                        episode=2,
+                        level=3,
+                        infohash="dddd4444",
+                        video_type="web_dl",
+                        title="Ep2 winner",
+                        episode_source="title",
+                        url="https://nekobt.to/torrents/101",
+                    ),
+                    make_release(
+                        episode=2,
+                        level=3,
+                        infohash="eeee5555",
+                        video_type="web_encode",
+                        title="Ep2 runner up",
+                        episode_source="mapped",
+                    ),
+                ]
+                with self.assertLogs("nekopull", level="DEBUG") as logs:
+                    picks = select(releases, settings, media_id="s1", state=state)
+        self.assertEqual([r.infohash for r in picks], ["dddd4444"])
+        joined = "\n".join(logs.output)
+        self.assertIn("s1: skipped S01E01 (1 candidate(s)): episode already in state", joined)
+        self.assertIn(
+            "s1: rejected S01E02 cccc3333 (Ep2 wrong level): level 0 not in [3] https://nekobt.to/torrents/99",
+            joined,
+        )
+        self.assertIn("s1: picked S01E02 (title) from 2 candidate(s): dddd4444", joined)
+        self.assertIn("https://nekobt.to/torrents/101", joined)
+        self.assertIn("s1:   not picked S01E02: eeee5555", joined)
 
 
 class FetchTest(unittest.TestCase):
@@ -1134,6 +1192,40 @@ class CommandsTest(unittest.TestCase):
             with State(config.state_path) as state:
                 self.assertTrue(state.has_episode("s1", 1, 1))
                 self.assertIsNotNone(state.last_poll("s1"))
+
+    def test_run_logs_details_and_keeps_clean_client_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            options = SimpleNamespace(dry_run=False, show=None)
+            seen_tags = []
+
+            def fake_add(magnet, tags):
+                seen_tags.append(tags)
+                return "added"
+
+            long_title = "[Group] Very Long Show Title That Exceeds Seventy Characters Easily S01E01 1080p"
+            release = make_release(
+                infohash="deadbeef1234567890abcdef1234567890abcdef",
+                title=long_title,
+                episode_source="title",
+                url="https://nekobt.to/torrents/42",
+            )
+            client = SimpleNamespace(add=fake_add)
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([release], "Canonical Title")
+            ), mock.patch("nekopull.make_client", return_value=client), self.assertLogs(
+                "nekopull", level="INFO"
+            ) as logs:
+                self.assertEqual(nekopull.command_run(config, options), 0)
+            self.assertEqual(seen_tags, [["Canonical Title"]])
+            joined = "\n".join(logs.output)
+            self.assertIn("creating state database at", joined)
+            self.assertIn(
+                "Canonical Title (s1): 1 releases, 1 new episode(s) https://nekobt.to/media/s1",
+                joined,
+            )
+            self.assertIn("S01E01 (from title) [1080p, L0, deadbeef]", joined)
+            self.assertIn(f"{long_title} (added) https://nekobt.to/torrents/42", joined)
 
     def test_verify_rejects_a_bad_key(self):
         with tempfile.TemporaryDirectory() as tmp:
