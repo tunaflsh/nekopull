@@ -330,8 +330,10 @@ begin
   AddLine(Lines, '');
 
   AddLine(Lines, '# Find show ids with: nekopull lookup "title"');
+  AddLine(Lines, '# Or add shows from the CLI: nekopull add s1539 --title "Dusk Beyond the End of the World"');
   AddLine(Lines, '# [[show]]');
   AddLine(Lines, '# media_id = "s1539"');
+  AddLine(Lines, '# title = "Dusk Beyond the End of the World"');
 
   SaveStringsToUTF8FileWithoutBOM(ConfigPath, Lines, False);
 end;

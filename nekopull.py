@@ -725,6 +725,7 @@ class Defaults:
 @dataclass(slots=True)
 class Show:
     media_id: str
+    title: str | None = None
     levels: list[int] | None = None
     codecs: list[str] | None = None
     video_types: list[str] | None = None
@@ -791,6 +792,7 @@ class Config:
 _TOP_LEVEL_KEYS = {"apikey", "state_path", "interval", "defaults", "show", "client"}
 _SHOW_KEYS = {
     "media_id",
+    "title",
     "begin",
     "levels",
     "codec",
@@ -806,6 +808,7 @@ _SHOW_KEYS = {
     "mtl",
     "otl",
 }
+_SHOW_EDITABLE_KEYS = _SHOW_KEYS - {"media_id"}
 _DEFAULT_KEYS = {
     "levels",
     "codec",
@@ -1006,24 +1009,12 @@ def _codec_list(path: Path, where: str, value) -> list[str] | None:
     return codecs
 
 
-def load_config(
-    path: Path | str = CONFIG_PATH,
+def _parse_config_dict(
+    raw: dict,
+    path: Path,
     *,
-    migrate: bool = True,
-    cache: dict[str, str] | None = None,
-    resolve: bool = True,
-) -> Config:
-    path = Path(path).expanduser()
-    try:
-        with path.open("rb") as handle:
-            raw = tomllib.load(handle)
-    except FileNotFoundError:
-        raise ConfigError(f"config not found: {path}") from None
-    except OSError as exc:
-        raise ConfigError(f"cannot read {path}: {exc}") from None
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: {exc}") from None
-
+    allow_empty_shows: bool = False,
+) -> tuple[Defaults, list[Show], dict, str, str, str | None, Path, str]:
     unknown_top = set(raw) - _TOP_LEVEL_KEYS
     if unknown_top:
         raise ConfigError(
@@ -1088,6 +1079,10 @@ def load_config(
             raise ConfigError(
                 f"{path}: show #{index}: `media_id` must not contain whitespace"
             )
+        title_raw = entry.get("title")
+        if title_raw is not None and not isinstance(title_raw, str):
+            raise ConfigError(f"{path}: show #{index}: `title` must be a string")
+        title = title_raw.strip() or None if isinstance(title_raw, str) else None
         for boolean_key in ("batch", "private_magnet", *_TOGGLE_KEYS):
             if boolean_key in entry and not isinstance(entry[boolean_key], bool):
                 raise ConfigError(
@@ -1096,6 +1091,7 @@ def load_config(
         shows.append(
             Show(
                 media_id=media_id,
+                title=title,
                 levels=_level_list(path, f"show #{index}", entry.get("levels")),
                 codecs=_codec_list(path, f"show #{index}", entry.get("codec")),
                 video_types=_video_type_list(path, f"show #{index}", entry.get("type")),
@@ -1112,7 +1108,7 @@ def load_config(
                 begin=_begin_value(path, f"show #{index}", entry.get("begin")),
             )
         )
-    if not shows:
+    if not shows and not allow_empty_shows:
         raise ConfigError(f"{path}: no [[show]] entries")
 
     client_raw = raw.get("client", {})
@@ -1152,6 +1148,47 @@ def load_config(
         val = table.get(cred_key)
         if val is not None and not isinstance(val, str):
             raise ConfigError(f"{path}: `{cred_key}` must be a string")
+
+    return (
+        defaults,
+        shows,
+        client_raw,
+        client_type,
+        client_url,
+        download_dir,
+        state_path,
+        interval,
+    )
+
+
+def load_config(
+    path: Path | str = CONFIG_PATH,
+    *,
+    migrate: bool = True,
+    cache: dict[str, str] | None = None,
+    resolve: bool = True,
+) -> Config:
+    path = Path(path).expanduser()
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except FileNotFoundError:
+        raise ConfigError(f"config not found: {path}") from None
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+
+    (
+        defaults,
+        shows,
+        client_raw,
+        client_type,
+        client_url,
+        download_dir,
+        state_path,
+        interval,
+    ) = _parse_config_dict(raw, path, allow_empty_shows=False)
 
     stash = migrate and secret_store_available()
     secrets = {} if cache is None else cache
@@ -1428,16 +1465,104 @@ def store_secret(name: str, value: str) -> bool:
     return True
 
 
-_TOML_STRING = (
-    r'(?:"""(?:[^"\\]|\\.|"(?!""))*"{3,5}'
-    r"|'''(?:[^']|'(?!''))*'{3,5}"
-    r'|"(?:[^"\\\n]|\\.)*"'
-    r"|'[^'\n]*')"
+_TOP_SCALAR_ORDER = ("apikey", "state_path", "interval")
+_CLIENT_KEY_ORDER = ("type", "url", "username", "password", "download_dir")
+_DEFAULTS_KEY_ORDER = (
+    "levels",
+    "codec",
+    "type",
+    "resolutions",
+    "groups",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
+    "batch",
+    "private_magnet",
+    "subdir",
 )
+_SHOW_KEY_ORDER = ("media_id", "title", "begin", *_DEFAULTS_KEY_ORDER)
+
+
+def _toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items() if v is not None) + " }"
+    raise TypeError(f"unsupported TOML value: {type(value).__name__}")
+
+
+def _ordered_keys(table: dict, preferred: tuple[str, ...]) -> list[str]:
+    seen = [key for key in preferred if key in table]
+    rest = sorted(key for key in table if key not in preferred)
+    return [*seen, *rest]
+
+
+def _dump_table_lines(table: dict, preferred: tuple[str, ...]) -> list[str]:
+    lines: list[str] = []
+    for key in _ordered_keys(table, preferred):
+        value = table[key]
+        if value is not None:
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    return lines
+
+
+def _dump_config_toml(raw: dict) -> str:
+    """Serialize a validated config mapping cleanly with stdlib primitives."""
+    blocks: list[list[str]] = []
+
+    scalar_keys = [
+        key
+        for key in _ordered_keys(raw, _TOP_SCALAR_ORDER)
+        if key not in {"client", "defaults", "show"} and not isinstance(raw[key], dict)
+    ]
+    scalar_lines = [
+        f"{_toml_key(key)} = {_toml_value(raw[key])}"
+        for key in scalar_keys
+        if raw[key] is not None
+    ]
+    if scalar_lines:
+        blocks.append(scalar_lines)
+
+    for section, preferred in (("client", _CLIENT_KEY_ORDER), ("defaults", _DEFAULTS_KEY_ORDER)):
+        table = raw.get(section)
+        if isinstance(table, dict):
+            blocks.append([f"[{section}]", *_dump_table_lines(table, preferred)])
+
+    for key in sorted(raw):
+        if key not in {"client", "defaults", "show"} and isinstance(raw[key], dict):
+            blocks.append([f"[{_toml_key(key)}]", *_dump_table_lines(raw[key], ())])
+
+    shows = raw.get("show")
+    if isinstance(shows, list):
+        for entry in shows:
+            if isinstance(entry, dict):
+                blocks.append(["[[show]]", *_dump_table_lines(entry, _SHOW_KEY_ORDER)])
+
+    if not blocks:
+        return ""
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    mode = path.stat().st_mode & 0o777
+    existed = path.exists()
+    mode = (path.stat().st_mode & 0o777) if existed else 0o600
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
@@ -1448,7 +1573,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
             raise
         with handle:
             handle.write(text)
-        shutil.copymode(path, temporary)
+        if existed:
+            shutil.copymode(path, temporary)
         os.replace(temporary, path)
     except OSError:
         temporary.unlink(missing_ok=True)
@@ -1458,21 +1584,25 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _stub_config(path: Path, keys: list[str]) -> bool:
     """Replace migrated credential values with the stub, in one write."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
         LOG.warning("cannot read %s to move credentials: %s", path, exc)
         return False
     for key in keys:
-        pattern = re.compile(
-            rf"^(?P<lead>\s*{re.escape(key)}\s*=\s*){_TOML_STRING}",
-            re.MULTILINE,
-        )
-        text, count = pattern.subn(lambda match: f'{match.group("lead")}"{SECRET_STUB}"', text, count=1)
-        if not count:
-            LOG.warning("cannot find `%s =` in %s", key, path)
-            return False
+        if key == "apikey":
+            if key not in raw:
+                LOG.warning("cannot find `%s =` in %s", key, path)
+                return False
+            raw[key] = SECRET_STUB
+        else:
+            client = raw.get("client")
+            if not isinstance(client, dict) or key not in client:
+                LOG.warning("cannot find `[client] %s =` in %s", key, path)
+                return False
+            client[key] = SECRET_STUB
     try:
-        _atomic_write_text(path, text)
+        _atomic_write_text(path, _dump_config_toml(raw))
     except OSError as exc:
         LOG.warning("cannot rewrite %s: %s", path, exc)
         return False
@@ -2429,7 +2559,7 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
             except sqlite3.Error as exc:
                 LOG.debug("cannot read %s: %s", config.state_path, exc)
         return 0
-    # Titles come from the polls, never from config comments.
+    # State titles take precedence over the decorative config title.
     titles: dict[str, str] = {}
     if config.state_path.exists():
         try:
@@ -2438,7 +2568,7 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
         except sqlite3.Error as exc:
             LOG.debug("cannot read %s: %s", config.state_path, exc)
     for show in config.shows:
-        display_name = titles.get(show.media_id) or show.media_id
+        display_name = titles.get(show.media_id) or show.title or show.media_id
         display = {"video_types": "type", "allow_batch": "batch"}
         overrides = {
             display.get(key, key): value
@@ -2496,58 +2626,242 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
     return 0
 
 
-def command_annotate(config: Config, options: argparse.Namespace) -> int:
-    """Rewrite the trailing comment on each media_id line with nekoBT's title."""
-    path = Path(options.config).expanduser()
-    try:
-        original = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f"error: cannot read {path}: {exc}", file=sys.stderr)
-        return 2
-
-    pattern = re.compile(r"""^(?P<lead>\s*media_id\s*=\s*")(?P<id>[^"]+)(?P<quote>")(?P<rest>.*?)(?P<newline>\n?)$""")
-    lines = original.splitlines(keepends=True)
-    out: list[str] = []
-    annotated = unchanged = failed = 0
-    for line in lines:
-        match = pattern.match(line)
-        if not match:
-            out.append(line)
-            continue
-        # annotate owns these comments, so it may drop an older annotation
-        # style here to avoid duplicating it next to the trailing one.
-        while out and out[-1].lstrip().startswith("# nekoBT title:"):
-            out.pop()
-        media_id = match.group("id")
+def _load_raw_config(path: Path, *, create: bool = False) -> tuple[dict, Path]:
+    path = Path(path).expanduser()
+    if not path.exists():
+        if not create:
+            raise ConfigError(f"config not found: {path}")
+        raw: dict = {}
+    else:
         try:
-            title = media_title(config.apikey, media_id)
-        except NekobtError as exc:
-            failed += 1
-            LOG.warning("%s: %s", media_id, exc)
-            out.append(line)
-            continue
-        if not title:
-            out.append(line)
-            continue
-        replacement = f'{match.group("lead")}{media_id}"  # {title}'
-        if line.endswith("\n"):
-            replacement += "\n"
-        annotated += 1
-        if replacement == line:
-            unchanged += 1
-        out.append(replacement)
-
-    updated = "".join(out)
-    if updated != original and not options.dry_run:
-        try:
-            _atomic_write_text(path, updated)
+            with path.open("rb") as handle:
+                raw = tomllib.load(handle)
         except OSError as exc:
-            print(f"error: cannot rewrite {path}: {exc}", file=sys.stderr)
+            raise ConfigError(f"cannot read {path}: {exc}") from None
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: {exc}") from None
+    _, _, _, _, _, _, state_path, _ = _parse_config_dict(raw, path, allow_empty_shows=True)
+    return raw, state_path
+
+
+def _split_csv_args(values: list[str]) -> list[str]:
+    parts = [part.strip() for item in values for part in item.split(",")]
+    if not any(parts):
+        return []
+    return [part for part in parts if part]
+
+
+def _apply_show_options(
+    entry: dict,
+    options: argparse.Namespace,
+    raw: dict,
+    *,
+    allow_unset: bool,
+) -> bool:
+    if options.title is not None and options.fetch_title:
+        raise ConfigError("cannot use both --title and --fetch-title")
+
+    unset = set(getattr(options, "unset", None) or []) if allow_unset else set()
+    changed = False
+
+    pending_sets: dict[str, object] = {}
+    if options.title is not None:
+        cleaned = options.title.strip()
+        if cleaned:
+            pending_sets["title"] = cleaned
+        elif allow_unset:
+            unset.add("title")
+        else:
+            changed = entry.pop("title", None) is not None or changed
+    elif options.fetch_title:
+        raw_key = raw.get("apikey", "")
+        apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
+        fetched = media_title(apikey, entry["media_id"])
+        if not fetched:
+            raise ConfigError(f"no title found for {entry['media_id']}")
+        pending_sets["title"] = fetched
+
+    if options.begin is not None:
+        text = options.begin.strip()
+        pending_sets["begin"] = int(text) if re.fullmatch(r"\d{1,4}", text) else text
+    if options.levels is not None:
+        raw_levels = _split_csv_args(options.levels)
+        try:
+            pending_sets["levels"] = [int(item) for item in raw_levels]
+        except ValueError:
+            raise ConfigError(f"`--levels` entries must be integers (got {raw_levels!r})") from None
+    for opt_name, key_name in (
+        ("codec", "codec"),
+        ("video_type", "type"),
+        ("resolutions", "resolutions"),
+        ("groups", "groups"),
+        ("audio", "audio"),
+        ("subs", "subs"),
+    ):
+        val = getattr(options, opt_name, None)
+        if val is not None:
+            pending_sets[key_name] = _split_csv_args(val)
+    if options.subdir is not None:
+        lowered = options.subdir.strip().lower()
+        if lowered == "true":
+            pending_sets["subdir"] = True
+        elif lowered == "false":
+            pending_sets["subdir"] = False
+        else:
+            pending_sets["subdir"] = options.subdir.strip()
+    for key in ("batch", "private_magnet", "hardsub", "mtl", "otl"):
+        val = getattr(options, key, None)
+        if val is not None:
+            pending_sets[key] = val
+
+    conflict = unset & set(pending_sets)
+    if conflict:
+        raise ConfigError(f"cannot both set and --unset {', '.join(sorted(conflict))}")
+
+    for key in unset:
+        if key in entry:
+            entry.pop(key)
+            changed = True
+    for key, value in pending_sets.items():
+        if entry.get(key) != value or type(entry.get(key)) is not type(value):
+            changed = True
+        entry[key] = value
+    return changed
+
+
+def command_add(config: Config | None, options: argparse.Namespace) -> int:
+    path = Path(options.config).expanduser()
+    media_id = options.media_id.strip()
+    if not media_id or re.search(r"\s", media_id):
+        raise ConfigError(f"{path}: `media_id` must be a non-empty id without whitespace")
+    raw, _ = _load_raw_config(path, create=True)
+    shows = list(raw.get("show", []))
+    if any(isinstance(entry, dict) and str(entry.get("media_id", "")).lower() == media_id.lower() for entry in shows):
+        raise ConfigError(f"{path}: {media_id} is already configured (use `edit` to modify it)")
+    entry: dict = {"media_id": media_id}
+    _apply_show_options(entry, options, raw, allow_unset=False)
+    shows.append(entry)
+    raw["show"] = shows
+    _parse_config_dict(raw, path, allow_empty_shows=True)
+    if not options.dry_run:
+        try:
+            _atomic_write_text(path, _dump_config_toml(raw))
+        except OSError as exc:
+            print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+            return 2
+    verb = "would add" if options.dry_run else "added"
+    label = f"{media_id} ({entry['title']})" if "title" in entry else media_id
+    print(f"{verb} {label}")
+    return 0
+
+
+def command_remove(config: Config | None, options: argparse.Namespace) -> int:
+    path = Path(options.config).expanduser()
+    raw, state_path = _load_raw_config(path, create=False)
+    shows = list(raw.get("show", []))
+    by_lower = {
+        str(entry.get("media_id", "")).lower(): entry
+        for entry in shows
+        if isinstance(entry, dict) and entry.get("media_id")
+    }
+    targets: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_id in options.shows:
+        key = raw_id.strip().lower()
+        if key not in by_lower:
+            raise ConfigError(f"{path}: show {raw_id!r} is not configured")
+        if key not in seen_lower:
+            seen_lower.add(key)
+            targets.append(by_lower[key]["media_id"])
+
+    remaining = [entry for entry in shows if str(entry.get("media_id", "")).lower() not in seen_lower]
+    if remaining:
+        raw["show"] = remaining
+    else:
+        raw.pop("show", None)
+    _parse_config_dict(raw, path, allow_empty_shows=True)
+
+    if not options.dry_run:
+        try:
+            _atomic_write_text(path, _dump_config_toml(raw))
+        except OSError as exc:
+            print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+            return 2
+        if options.forget and state_path.exists():
+            with State(state_path) as state:
+                for media_id in targets:
+                    state.forget(media_id)
+                    state.reset_poll(media_id)
+
+    verb = "would remove" if options.dry_run else "removed"
+    suffix = " (would forget recorded state)" if (options.forget and options.dry_run) else (
+        " (and forgot recorded state)" if options.forget else ""
+    )
+    for media_id in targets:
+        print(f"{verb} {media_id}{suffix}")
+    return 0
+
+
+def command_edit(config: Config | None, options: argparse.Namespace) -> int:
+    path = Path(options.config).expanduser()
+    raw, _ = _load_raw_config(path, create=False)
+    shows = list(raw.get("show", []))
+    target_lower = options.media_id.strip().lower()
+    index = next(
+        (
+            i
+            for i, entry in enumerate(shows)
+            if isinstance(entry, dict) and str(entry.get("media_id", "")).lower() == target_lower
+        ),
+        None,
+    )
+    if index is None:
+        raise ConfigError(f"{path}: show {options.media_id!r} is not configured")
+
+    entry = dict(shows[index])
+    had_mutation = any(
+        getattr(options, attr, None) is not None
+        for attr in (
+            "title",
+            "begin",
+            "levels",
+            "codec",
+            "video_type",
+            "resolutions",
+            "groups",
+            "audio",
+            "subs",
+            "subdir",
+            "batch",
+            "private_magnet",
+            "hardsub",
+            "mtl",
+            "otl",
+            "unset",
+        )
+    ) or bool(options.fetch_title)
+    if not had_mutation:
+        raise ConfigError("nothing to change: specify at least one option or --unset")
+
+    changed = _apply_show_options(entry, options, raw, allow_unset=True)
+    shows[index] = entry
+    raw["show"] = shows
+    _parse_config_dict(raw, path, allow_empty_shows=True)
+
+    if changed and not options.dry_run:
+        try:
+            _atomic_write_text(path, _dump_config_toml(raw))
+        except OSError as exc:
+            print(f"error: cannot write {path}: {exc}", file=sys.stderr)
             return 2
 
-    verb = "would annotate" if options.dry_run else "annotated"
-    print(f"{verb} {annotated} show(s), {unchanged} already up to date, {failed} failed")
-    return 1 if failed else 0
+    if not changed:
+        print(f"{entry['media_id']}: no changes")
+    else:
+        verb = "would update" if options.dry_run else "updated"
+        label = f"{entry['media_id']} ({entry['title']})" if "title" in entry else entry["media_id"]
+        print(f"{verb} {label}")
+    return 0
 
 
 def command_verify(config: Config) -> int:
@@ -2587,13 +2901,40 @@ def command_verify(config: Config) -> int:
     return 1 if failures else 0
 
 
+_SHOW_OPTION_FLAGS = [
+    "--title",
+    "--fetch-title",
+    "--begin",
+    "--levels",
+    "--codec",
+    "--type",
+    "--resolutions",
+    "--groups",
+    "--audio",
+    "--subs",
+    "--hardsub",
+    "--no-hardsub",
+    "--mtl",
+    "--no-mtl",
+    "--otl",
+    "--no-otl",
+    "--batch",
+    "--no-batch",
+    "--private-magnet",
+    "--no-private-magnet",
+    "--subdir",
+    "--dry-run",
+]
+
 _COMPLETIONS = {
     "global": ["--config", "--version", "-v", "--verbose", "--log-file", "--log-backups"],
     "commands": {
         "run": ["--dry-run", "--show"],
         "lookup": ["--limit", "--groups", "--episodes"],
         "list": ["--episodes"],
-        "annotate": ["--dry-run"],
+        "add": [*_SHOW_OPTION_FLAGS],
+        "remove": ["--forget", "--dry-run"],
+        "edit": [*_SHOW_OPTION_FLAGS, "--unset"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
         "verify": [],
@@ -2723,7 +3064,13 @@ _nekopull() {
             --show|--episodes) _nekopull_lines "$cur" _nekopull_ids; return 0 ;;
             --episode) _nekopull_lines "$cur" _nekopull_episodes; return 0 ;;
             --interval) _nekopull_offer "$cur" 30m 1h 6h 1d; return 0 ;;
-            --limit|--log-backups) return 0 ;;
+            --unset) _nekopull_offer "$cur" audio batch begin codec groups hardsub levels mtl otl private_magnet resolutions subdir subs title type; return 0 ;;
+            --codec) _nekopull_offer "$cur" h264 h265 av1 vp9 mpeg2 xvid wmv vc1; return 0 ;;
+            --type) _nekopull_offer "$cur" bd_disc bd_mini bd_encode bd_remux web_dl web_encode web_mini tv_encode tv_raw dvd_disc dvd_encode dvd_raw hybrid laserdisc vhs other; return 0 ;;
+            --resolutions) _nekopull_offer "$cur" 2160p 1080p 720p 480p; return 0 ;;
+            --levels) _nekopull_offer "$cur" 0 1 2 3 4; return 0 ;;
+            --subdir) _nekopull_offer "$cur" true false; return 0 ;;
+            --limit|--log-backups|--title|--begin|--groups|--audio|--subs) return 0 ;;
         esac
     fi
     i=1
@@ -2732,7 +3079,7 @@ _nekopull() {
         case "$word" in
             --config|--log-file|--log-backups)
                 if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi ;;
-            run|lookup|list|annotate|forget|daemon|verify|completion) cmd="$word"; break ;;
+            run|lookup|list|add|remove|edit|forget|daemon|verify|completion) cmd="$word"; break ;;
             *) (( i++ )) ;;
         esac
     done
@@ -2749,6 +3096,13 @@ _nekopull() {
         --episodes) [[ "$cmd" == "list" ]] && { _nekopull_lines "$cur" _nekopull_ids; return 0; } ;;
         --episode) [[ "$cmd" == "forget" ]] && { _nekopull_lines "$cur" _nekopull_episodes; return 0; } ;;
         --interval) [[ "$cmd" == "daemon" ]] && { _nekopull_offer "$cur" 30m 1h 6h 1d; return 0; } ;;
+        --unset) [[ "$cmd" == "edit" ]] && { _nekopull_offer "$cur" audio batch begin codec groups hardsub levels mtl otl private_magnet resolutions subdir subs title type; return 0; } ;;
+        --codec) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer "$cur" h264 h265 av1 vp9 mpeg2 xvid wmv vc1; return 0; } ;;
+        --type) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer "$cur" bd_disc bd_mini bd_encode bd_remux web_dl web_encode web_mini tv_encode tv_raw dvd_disc dvd_encode dvd_raw hybrid laserdisc vhs other; return 0; } ;;
+        --resolutions) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer "$cur" 2160p 1080p 720p 480p; return 0; } ;;
+        --levels) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer "$cur" 0 1 2 3 4; return 0; } ;;
+        --subdir) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer "$cur" true false; return 0; } ;;
+        --title|--begin|--groups|--audio|--subs) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && return 0 ;;
         --limit) [[ "$cmd" == "lookup" ]] && return 0 ;;
     esac
     if [[ "$cur" == -* ]]; then
@@ -2759,7 +3113,7 @@ _nekopull() {
         return 0
     fi
     case "$cmd" in
-        forget)
+        forget|remove|edit)
             _nekopull_lines "$cur" _nekopull_ids ;;
         completion)
             if [[ "$prev" != "bash" && "$prev" != "zsh" && "$prev" != "powershell" ]]; then
@@ -2906,12 +3260,15 @@ _nekopull() {
     if [[ $prev == --limit || $prev == --log-backups || $cur == --limit=* || $cur == --log-backups=* ]]; then
         return
     fi
+    if [[ $prev == --title || $prev == --begin || $prev == --groups || $prev == --audio || $prev == --subs || $cur == --title=* || $cur == --begin=* || $cur == --groups=* || $cur == --audio=* || $cur == --subs=* ]]; then
+        return
+    fi
     i=2
     while (( i < CURRENT )); do
         word=$words[i]
         case $word in
             --config|--log-file|--log-backups) (( i += 2 )) ;;
-            run|lookup|list|annotate|forget|daemon|verify|completion) cmd=$word; break ;;
+            run|lookup|list|add|remove|edit|forget|daemon|verify|completion) cmd=$word; break ;;
             *) (( i++ )) ;;
         esac
     done
@@ -2923,6 +3280,31 @@ _nekopull() {
         _nekopull_shows
         return
     fi
+    if [[ $cmd == edit && $prev == --unset ]]; then
+        compadd -- audio batch begin codec groups hardsub levels mtl otl private_magnet resolutions subdir subs title type
+        return
+    fi
+    if [[ $cmd == edit && $cur == --unset=* ]]; then
+        compset -P '*='
+        compadd -- audio batch begin codec groups hardsub levels mtl otl private_magnet resolutions subdir subs title type
+        return
+    fi
+    if [[ $cmd == add || $cmd == edit ]]; then
+        case $prev in
+            --codec) compadd -- h264 h265 av1 vp9 mpeg2 xvid wmv vc1; return ;;
+            --type) compadd -- bd_disc bd_mini bd_encode bd_remux web_dl web_encode web_mini tv_encode tv_raw dvd_disc dvd_encode dvd_raw hybrid laserdisc vhs other; return ;;
+            --resolutions) compadd -- 2160p 1080p 720p 480p; return ;;
+            --levels) compadd -- 0 1 2 3 4; return ;;
+            --subdir) compadd -- true false; return ;;
+        esac
+        case $cur in
+            --codec=*) compset -P '*='; compadd -- h264 h265 av1 vp9 mpeg2 xvid wmv vc1; return ;;
+            --type=*) compset -P '*='; compadd -- bd_disc bd_mini bd_encode bd_remux web_dl web_encode web_mini tv_encode tv_raw dvd_disc dvd_encode dvd_raw hybrid laserdisc vhs other; return ;;
+            --resolutions=*) compset -P '*='; compadd -- 2160p 1080p 720p 480p; return ;;
+            --levels=*) compset -P '*='; compadd -- 0 1 2 3 4; return ;;
+            --subdir=*) compset -P '*='; compadd -- true false; return ;;
+        esac
+    fi
     if [[ $cur == -* ]]; then
         case $cmd in
 @ZSH_CASES@
@@ -2931,7 +3313,7 @@ _nekopull() {
         return
     fi
     case $cmd in
-        forget)
+        forget|remove|edit)
             _nekopull_shows ;;
         completion)
             [[ $prev == bash || $prev == zsh || $prev == powershell ]] || compadd -- bash zsh powershell ;;
@@ -3085,15 +3467,38 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
     if ($wordToComplete -like '--interval=*') {
         return Complete-NekopullWords @('--interval=30m', '--interval=1h', '--interval=6h', '--interval=1d')
     }
-    if ($wordToComplete -like '--limit=*') {
+    if ($wordToComplete -like '--limit=*' -or $wordToComplete -like '--title=*' -or $wordToComplete -like '--begin=*' -or $wordToComplete -like '--groups=*' -or $wordToComplete -like '--audio=*' -or $wordToComplete -like '--subs=*') {
         return
+    }
+    $showKeys = @('audio', 'batch', 'begin', 'codec', 'groups', 'hardsub', 'levels', 'mtl', 'otl', 'private_magnet', 'resolutions', 'subdir', 'subs', 'title', 'type')
+    $codecs = @('h264', 'h265', 'av1', 'vp9', 'mpeg2', 'xvid', 'wmv', 'vc1')
+    $videoTypes = @('bd_disc', 'bd_mini', 'bd_encode', 'bd_remux', 'web_dl', 'web_encode', 'web_mini', 'tv_encode', 'tv_raw', 'dvd_disc', 'dvd_encode', 'dvd_raw', 'hybrid', 'laserdisc', 'vhs', 'other')
+    $resolutions = @('2160p', '1080p', '720p', '480p')
+    $levels = @('0', '1', '2', '3', '4')
+    if ($wordToComplete -like '--unset=*') {
+        return Complete-NekopullWords ($showKeys | ForEach-Object { "--unset=$_" })
+    }
+    if ($wordToComplete -like '--codec=*') {
+        return Complete-NekopullWords ($codecs | ForEach-Object { "--codec=$_" })
+    }
+    if ($wordToComplete -like '--type=*') {
+        return Complete-NekopullWords ($videoTypes | ForEach-Object { "--type=$_" })
+    }
+    if ($wordToComplete -like '--resolutions=*') {
+        return Complete-NekopullWords ($resolutions | ForEach-Object { "--resolutions=$_" })
+    }
+    if ($wordToComplete -like '--levels=*') {
+        return Complete-NekopullWords ($levels | ForEach-Object { "--levels=$_" })
+    }
+    if ($wordToComplete -like '--subdir=*') {
+        return Complete-NekopullWords @('--subdir=true', '--subdir=false')
     }
 
     $cmd = $null
     for ($i = 0; $i -lt $tokens.Count; $i++) {
         $w = $tokens[$i]
         if ($w -in @('--config', '--log-file', '--log-backups')) { $i++; continue }
-        if ($w -match '^(run|lookup|list|annotate|forget|daemon|verify|completion)$') {
+        if ($w -match '^(run|lookup|list|add|remove|edit|forget|daemon|verify|completion)$') {
             $cmd = $w
             break
         }
@@ -3111,6 +3516,17 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
         '--episodes' { if ($cmd -eq 'list') { return Complete-NekopullShows '' } }
         '--episode' { if ($cmd -eq 'forget') { return Complete-NekopullEpisodes '' } }
         '--interval' { if ($cmd -eq 'daemon') { return Complete-NekopullWords @('30m', '1h', '6h', '1d') } }
+        '--unset' { if ($cmd -eq 'edit') { return Complete-NekopullWords $showKeys } }
+        '--codec' { if ($cmd -in @('add', 'edit')) { return Complete-NekopullWords $codecs } }
+        '--type' { if ($cmd -in @('add', 'edit')) { return Complete-NekopullWords $videoTypes } }
+        '--resolutions' { if ($cmd -in @('add', 'edit')) { return Complete-NekopullWords $resolutions } }
+        '--levels' { if ($cmd -in @('add', 'edit')) { return Complete-NekopullWords $levels } }
+        '--subdir' { if ($cmd -in @('add', 'edit')) { return Complete-NekopullWords @('true', 'false') } }
+        '--title' { if ($cmd -in @('add', 'edit')) { return } }
+        '--begin' { if ($cmd -in @('add', 'edit')) { return } }
+        '--groups' { if ($cmd -in @('add', 'edit')) { return } }
+        '--audio' { if ($cmd -in @('add', 'edit')) { return } }
+        '--subs' { if ($cmd -in @('add', 'edit')) { return } }
         '--limit' { if ($cmd -eq 'lookup') { return } }
     }
 
@@ -3123,7 +3539,7 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
     }
 
     switch ($cmd) {
-        'forget' { return Complete-NekopullShows '' }
+        { $_ -in @('forget', 'remove', 'edit') } { return Complete-NekopullShows '' }
         'completion' {
             if ($prev -notin @('bash', 'zsh', 'powershell')) {
                 return Complete-NekopullWords @('bash', 'zsh', 'powershell')
@@ -3158,6 +3574,66 @@ def _non_negative_int(value: str) -> int:
     if number < 0:
         raise argparse.ArgumentTypeError("must be >= 0")
     return number
+
+
+def _add_show_option_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--title", default=None, help="decorative display title for this show")
+    subparser.add_argument(
+        "--fetch-title",
+        action="store_true",
+        help="look up the show's title from nekoBT and store it in `title`",
+    )
+    subparser.add_argument("--begin", default=None, help="first episode to pull (e.g. S03, S03E07, 55)")
+    subparser.add_argument(
+        "--levels", action="append", metavar="N", help="sub levels (comma-separated or repeatable)"
+    )
+    subparser.add_argument(
+        "--codec", action="append", metavar="CODEC", help="codecs (comma-separated or repeatable)"
+    )
+    subparser.add_argument(
+        "--type",
+        dest="video_type",
+        action="append",
+        metavar="TYPE",
+        help="release types (comma-separated or repeatable)",
+    )
+    subparser.add_argument(
+        "--resolutions",
+        action="append",
+        metavar="RES",
+        help="resolutions (comma-separated or repeatable)",
+    )
+    subparser.add_argument(
+        "--groups", action="append", metavar="NAME", help="release groups (comma-separated or repeatable)"
+    )
+    subparser.add_argument(
+        "--audio", action="append", metavar="LANG", help="audio languages (comma-separated or repeatable)"
+    )
+    subparser.add_argument(
+        "--subs", action="append", metavar="LANG", help="subtitle languages (comma-separated or repeatable)"
+    )
+    subparser.add_argument(
+        "--hardsub", action=argparse.BooleanOptionalAction, default=None, help="allow/forbid hardsubs"
+    )
+    subparser.add_argument(
+        "--mtl", action=argparse.BooleanOptionalAction, default=None, help="allow/forbid machine TL"
+    )
+    subparser.add_argument(
+        "--otl", action=argparse.BooleanOptionalAction, default=None, help="allow/forbid AI/OCR TL"
+    )
+    subparser.add_argument(
+        "--batch", action=argparse.BooleanOptionalAction, default=None, help="allow/forbid season batches"
+    )
+    subparser.add_argument(
+        "--private-magnet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="request private/passkeyed magnets",
+    )
+    subparser.add_argument(
+        "--subdir", default=None, help="subfolder policy: true, false, or custom folder name"
+    )
+    subparser.add_argument("--dry-run", action="store_true", help="report without rewriting config")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3212,11 +3688,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     listing.set_defaults(func=command_list)
 
-    annotate = subparsers.add_parser(
-        "annotate", help="write nekoBT's title next to each media_id as a comment"
+    add = subparsers.add_parser("add", help="add a show to config.toml")
+    add.add_argument("media_id", metavar="MEDIA_ID", help="show id to add (e.g. s1539)")
+    _add_show_option_args(add)
+    add.set_defaults(func=command_add)
+
+    remove = subparsers.add_parser("remove", help="remove show(s) from config.toml")
+    remove.add_argument("shows", nargs="+", metavar="MEDIA_ID", help="show ids to remove")
+    remove.add_argument(
+        "--forget",
+        action="store_true",
+        help="also forget recorded episodes and poll time from state",
     )
-    annotate.add_argument("--dry-run", action="store_true", help="report without rewriting")
-    annotate.set_defaults(func=command_annotate)
+    remove.add_argument("--dry-run", action="store_true", help="report without changing config or state")
+    remove.set_defaults(func=command_remove)
+
+    edit = subparsers.add_parser("edit", help="update a configured show's title or overrides")
+    edit.add_argument("media_id", metavar="MEDIA_ID", help="show id to update")
+    _add_show_option_args(edit)
+    edit.add_argument(
+        "--unset",
+        action="append",
+        metavar="KEY",
+        choices=sorted(_SHOW_EDITABLE_KEYS),
+        help="remove an option from this [[show]] entry (repeatable)",
+    )
+    edit.set_defaults(func=command_edit)
 
     forget = subparsers.add_parser(
         "forget", help="drop the record of which releases were added, so the next poll offers them again"
@@ -3302,20 +3799,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         migrate = options.command in {"run", "verify"} and not getattr(options, "dry_run", False)
-        # Resolve secrets only where they are used: `list`, `annotate` and a dry
-        # run only reach nekoBT's public endpoints and must not block on a locked
-        # keyring.
+        # Resolve secrets only where they are used: `list`, `add`, `remove`,
+        # `edit` and a dry run must not block on a locked keyring.
         resolve = options.command in {"verify", "daemon"} or (
             options.command == "run" and not getattr(options, "dry_run", False)
         )
-        try:
-            config = load_config(options.config, migrate=migrate, resolve=resolve)
-        except ConfigError as exc:
-            if options.command in {"lookup", "completion"}:
-                config = None  # neither needs a config file
-            else:
-                LOG.error("%s", exc)
-                return 2
+        if options.command in {"add", "remove", "edit"}:
+            config = None
+        else:
+            try:
+                config = load_config(options.config, migrate=migrate, resolve=resolve)
+            except ConfigError as exc:
+                if options.command in {"lookup", "completion"}:
+                    config = None  # neither needs a config file
+                else:
+                    LOG.error("%s", exc)
+                    return 2
         try:
             return options.func(config, options)
         except (ConfigError, NekobtError) as exc:

@@ -929,7 +929,7 @@ class ConfigTest(unittest.TestCase):
     def test_unknown_show_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
-                tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\ntitle = "x"\n'
+                tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nbogus = "x"\n'
             )
             with self.assertRaises(ConfigError):
                 load_config(path, migrate=False)
@@ -952,10 +952,10 @@ class ConfigTest(unittest.TestCase):
                 path.read_text(), 'apikey = "keyring"\n\n[[show]]\nmedia_id = "s1"\n'
             )
 
-    def test_migration_preserves_a_trailing_comment(self):
+    def test_migration_rewrites_clean_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
-                tmp, 'apikey = "secret-value"  # inline\n\n[[show]]\nmedia_id = "s1"\n'
+                tmp, 'apikey = "secret-value"  # inline\n\n[[show]]\nmedia_id = "s1"\ntitle = "Show One"\n'
             )
             with mock.patch("nekopull.sys.platform", "linux"), \
                     mock.patch("nekopull.secret_tool_available", return_value=True), \
@@ -964,7 +964,12 @@ class ConfigTest(unittest.TestCase):
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ):
                 load_config(path)
-            self.assertIn('apikey = "keyring"  # inline', path.read_text())
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('apikey = "keyring"', text)
+            self.assertNotIn("# inline", text)
+            parsed = nekopull.tomllib.loads(text)
+            self.assertEqual(parsed["apikey"], "keyring")
+            self.assertEqual(parsed["show"], [{"media_id": "s1", "title": "Show One"}])
 
     def test_client_credentials_migrated(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1735,7 +1740,9 @@ class CliTest(unittest.TestCase):
                 "    'nekopull completion powershell ',\n"
                 f"    'nekopull --config {cfg_quoted} run --show ',\n"
                 f"    'nekopull --config {cfg_quoted} forget s1 --episode ',\n"
-                f"    'nekopull --config={cfg_quoted} forget s1 --episode=S03'\n"
+                f"    'nekopull --config={cfg_quoted} forget s1 --episode=S03',\n"
+                "    'nekopull edit s1 --unset ',\n"
+                f"    'nekopull --config {cfg_quoted} remove '\n"
                 ")\n"
                 "$out = @{}\n"
                 "foreach ($c in $cases) {\n"
@@ -1783,7 +1790,7 @@ class CliTest(unittest.TestCase):
                     msg=f"{shell} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
                 )
                 data = json.loads(proc.stdout)
-                for subcmd in ("run", "daemon", "forget", "completion"):
+                for subcmd in ("run", "daemon", "add", "remove", "edit", "forget", "completion"):
                     self.assertIn(subcmd, data["nekopull "]["texts"])
                 for flag in ("--config", "--log-file", "--log-backups", "--verbose", "-v", "--version"):
                     self.assertIn(flag, data["nekopull -"]["texts"])
@@ -1807,6 +1814,9 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(data[ep_case]["texts"], ["S03E09"])
                 ep_eq_case = f"nekopull --config={cfg_quoted} forget s1 --episode=S03"
                 self.assertEqual(data[ep_eq_case]["texts"], ["--episode=S03E09"])
+                self.assertIn("title", data["nekopull edit s1 --unset "]["texts"])
+                rm_case = f"nekopull --config {cfg_quoted} remove "
+                self.assertEqual(data[rm_case]["texts"], ["s1"])
 
     def test_completions_list_titles_for_the_menu(self):
         bash_script = nekopull._bash_completion()
@@ -2009,56 +2019,6 @@ class CliTest(unittest.TestCase):
         with mock.patch("nekopull.sys.platform", "win32"), mock.patch.dict(os.environ, {}, clear=True):
             self.assertFalse(nekopull._supports_hyperlinks(tty))
 
-    def test_annotate_writes_titles(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(
-                tmp,
-                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n\n'
-                '[[show]]\n# nekoBT title: stale\nmedia_id = "s2"\nbegin = "S01E05"\n',
-            )
-            titles = {"s1": "Canonical One", "s2": "Canonical Two"}
-            options = SimpleNamespace(config=path, dry_run=False)
-            with mock.patch("nekopull.media_title", side_effect=lambda key, mid: titles[mid]), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(nekopull.command_annotate(load_config(path, migrate=False), options), 0)
-            text = path.read_text()
-            self.assertIn('media_id = "s1"  # Canonical One', text)
-            self.assertIn('media_id = "s2"  # Canonical Two', text)
-            self.assertNotIn("nekoBT title:", text)
-            self.assertIn('begin = "S01E05"', text)
-
-    def test_annotate_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            options = SimpleNamespace(config=path, dry_run=False)
-            config = load_config(path, migrate=False)
-            with mock.patch("nekopull.media_title", return_value="One"), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                nekopull.command_annotate(config, options)
-                first = path.read_text()
-                nekopull.command_annotate(config, options)
-            self.assertEqual(path.read_text(), first)
-
-    def test_annotate_dry_run_leaves_the_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            before = path.read_text()
-            options = SimpleNamespace(config=path, dry_run=True)
-            with mock.patch("nekopull.media_title", return_value="One"), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(nekopull.command_annotate(load_config(path, migrate=False), options), 0)
-            self.assertEqual(path.read_text(), before)
-
-    def test_annotate_keeps_the_line_when_the_lookup_fails(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            options = SimpleNamespace(config=path, dry_run=False)
-            with mock.patch("nekopull.media_title", side_effect=nekopull.NekobtError("down")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                code = nekopull.command_annotate(load_config(path, migrate=False), options)
-            self.assertEqual(code, 1)
-            self.assertIn('media_id = "s1"', path.read_text())
-
     def test_interval_comes_from_the_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
@@ -2173,16 +2133,6 @@ class CliTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("s1", buffer.getvalue())
             self.assertNotIn("One", buffer.getvalue())
-
-    def test_annotate_never_asks_for_the_key(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
-                    mock.patch("nekopull.media_title", return_value="One"), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                code = nekopull.main(["--config", str(path), "annotate"])
-            self.assertEqual(code, 0)
-            self.assertIn('media_id = "s1"  # One', path.read_text())
 
     def test_dry_run_never_asks_for_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2316,17 +2266,6 @@ class CliTest(unittest.TestCase):
             with State(db_path, readonly=True) as ro:
                 self.assertEqual(ro.episodes("s1"), [(1, 2)])
 
-    def test_annotate_utf8_round_trip(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            options = SimpleNamespace(config=path, dry_run=False)
-            with mock.patch("nekopull.media_title", return_value="薬屋のひとりごと — 第2期"), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(
-                    nekopull.command_annotate(load_config(path, migrate=False), options), 0
-                )
-            self.assertIn('media_id = "s1"  # 薬屋のひとりごと — 第2期', path.read_text(encoding="utf-8"))
-
     def test_log_file_writes_timestamped_rotating_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
@@ -2406,20 +2345,6 @@ class AuditFixesTest(unittest.TestCase):
             self.assertNotIn("bar", text)
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-
-    def test_annotate_preserves_file_permissions(self):
-        if sys.platform == "win32":
-            self.skipTest("POSIX file mode test")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            os.chmod(path, 0o600)
-            options = SimpleNamespace(config=path, dry_run=False)
-            with mock.patch("nekopull.media_title", return_value="Canonical One"), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(
-                    nekopull.command_annotate(load_config(path, migrate=False), options), 0
-                )
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_run_once_does_not_record_client_add_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2739,6 +2664,199 @@ class ClientRegistryTest(unittest.TestCase):
     def test_unknown_backend(self):
         with self.assertRaises(ConfigError):
             make_client(ClientConfig(type="rtorrent"))
+
+
+class ShowManagementTest(unittest.TestCase):
+    def test_dump_config_toml_round_trips_special_values(self):
+        raw = {
+            "apikey": "keyring",
+            "interval": "6h",
+            "client": {"type": "transmission", "url": "http://127.0.0.1:9091/transmission/rpc", "download_dir": 'D:\\Anime\\"Active"'},
+            "defaults": {"levels": [0, 1], "codec": ["h265", "av1"], "batch": False, "groups": []},
+            "show": [
+                {
+                    "media_id": "s1539",
+                    "title": '薬屋のひとりごと — "第2期" \\ Test',
+                    "begin": 55,
+                    "levels": [0, 2],
+                    "subdir": "Apothecary Diaries",
+                    "hardsub": False,
+                }
+            ],
+        }
+        dumped = nekopull._dump_config_toml(raw)
+        self.assertEqual(nekopull.tomllib.loads(dumped), raw)
+
+    def test_show_title_parsed_and_displayed_by_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.db"
+            path = write_config(
+                tmp,
+                f'state_path = {json.dumps(str(state_path))}\n\n'
+                '[[show]]\nmedia_id = "s1"\ntitle = "Config Title One"\n\n'
+                '[[show]]\nmedia_id = "s2"\ntitle = "  Config Title Two  "\n\n'
+                '[[show]]\nmedia_id = "s3"\n',
+            )
+            with State(state_path) as state:
+                state.record_media("s1", "State Polled Title")
+            config = load_config(path, migrate=False)
+            self.assertEqual(config.shows[0].title, "Config Title One")
+            self.assertEqual(config.shows[1].title, "Config Title Two")
+            self.assertIsNone(config.shows[2].title)
+            self.assertNotIn("title", config.shows[0].overrides())
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(nekopull.command_list(config), 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines[0], "s1\tState Polled Title")
+            self.assertEqual(lines[1], "s2\tConfig Title Two")
+            self.assertEqual(lines[2], "s3\ts3")
+
+            bad = write_config(tmp, '[[show]]\nmedia_id = "s1"\ntitle = 123\n')
+            with self.assertRaises(ConfigError):
+                load_config(bad, migrate=False)
+
+    def test_cli_add_creates_and_appends_without_keyring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "sub" / "config.toml"
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = nekopull.main([
+                    "--config", str(cfg_path),
+                    "add", "s1539",
+                    "--title", "薬屋のひとりごと",
+                    "--levels", "0,1",
+                    "--codec", "h265", "--codec", "av1",
+                    "--audio", "ja",
+                    "--subs", "en,enm",
+                    "--begin", "S02E01",
+                    "--batch",
+                    "--no-mtl",
+                    "--subdir", "false",
+                ])
+            self.assertEqual(code, 0)
+            self.assertTrue(cfg_path.exists())
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+            loaded = load_config(cfg_path, migrate=False)
+            show = loaded.shows[0]
+            self.assertEqual(show.media_id, "s1539")
+            self.assertEqual(show.title, "薬屋のひとりごと")
+            self.assertEqual(show.levels, [0, 1])
+            self.assertEqual(show.codecs, ["h265", "av1"])
+            self.assertEqual(show.audio, ["ja"])
+            self.assertEqual(show.subs, ["en", "enm"])
+            self.assertEqual(show.begin, (2, 1))
+            self.assertTrue(show.allow_batch)
+            self.assertIs(show.mtl, False)
+            self.assertIs(show.subdir, False)
+
+            with mock.patch("nekopull.media_title", return_value="Fire Force") as fetch, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code2 = nekopull.main(["--config", str(cfg_path), "add", "s4147", "--fetch-title", "--begin", "55"])
+            self.assertEqual(code2, 0)
+            fetch.assert_called_once_with("", "s4147")
+            loaded2 = load_config(cfg_path, migrate=False)
+            self.assertEqual([s.media_id for s in loaded2.shows], ["s1539", "s4147"])
+            self.assertEqual(loaded2.shows[1].title, "Fire Force")
+            self.assertEqual(loaded2.shows[1].begin, 55)
+
+    def test_cli_add_rejects_duplicates_and_invalid_values_without_touching_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(tmp, 'apikey = "keyring"\n\n[[show]]\nmedia_id = "s1"\ntitle = "One"\n')
+            before = path.read_text(encoding="utf-8")
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "S1"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--levels", "abc"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--begin", "nope"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "bad id"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--dry-run"]), 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_cli_edit_updates_unsets_and_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "keyring"\n\n[[show]]\nmedia_id = "s1"\ntitle = "Old"\nlevels = [0]\nmtl = false\n',
+            )
+            if sys.platform != "win32":
+                os.chmod(path, 0o600)
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = nekopull.main([
+                    "--config", str(path),
+                    "edit", "S1",
+                    "--title", "New Title",
+                    "--groups", "",
+                    "--subdir", "Custom Folder",
+                    "--unset", "levels",
+                    "--unset", "mtl",
+                ])
+            self.assertEqual(code, 0)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            show = load_config(path, migrate=False, resolve=False).shows[0]
+            self.assertEqual(show.media_id, "s1")
+            self.assertEqual(show.title, "New Title")
+            self.assertEqual(show.groups, [])
+            self.assertEqual(show.subdir, "Custom Folder")
+            self.assertIsNone(show.levels)
+            self.assertIsNone(show.mtl)
+
+            before = path.read_text(encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "missing", "--title", "x"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1", "--title", "x", "--unset", "title"]), 2)
+                self.assertEqual(nekopull.main(["--config", str(path), "edit", "s1", "--type", "invalid"]), 2)
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_cli_remove_and_forget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.db"
+            path = write_config(
+                tmp,
+                'apikey = "keyring"\n'
+                f'state_path = {json.dumps(str(state_path))}\n\n'
+                '[[show]]\nmedia_id = "s1"\ntitle = "One"\n\n'
+                '[[show]]\nmedia_id = "s2"\ntitle = "Two"\n',
+            )
+            with State(state_path) as state:
+                state.record_media("s1", "One")
+                state.record("s1", make_release(infohash="ih1", season=1, episode=1))
+                state.mark_polled("s1", 1000)
+                state.record("s2", make_release(infohash="ih2", season=1, episode=2))
+
+            before = path.read_text(encoding="utf-8")
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                # Atomic: unknown id leaves s1 and state untouched
+                self.assertEqual(nekopull.main(["--config", str(path), "remove", "s1", "unknown", "--forget"]), 2)
+                # Dry run leaves both untouched
+                self.assertEqual(nekopull.main(["--config", str(path), "remove", "s1", "--forget", "--dry-run"]), 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            with State(state_path, readonly=True) as state:
+                self.assertEqual(state.episodes("s1"), [(1, 1)])
+
+            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "remove", "S1", "--forget"]), 0)
+            loaded = load_config(path, migrate=False, resolve=False)
+            self.assertEqual([s.media_id for s in loaded.shows], ["s2"])
+            with State(state_path, readonly=True) as state:
+                self.assertEqual(state.episodes("s1"), [])
+                self.assertIsNone(state.last_poll("s1"))
+                self.assertEqual(state.episodes("s2"), [(1, 2)])
+
+            # Removing the last show leaves valid TOML without `show = []`
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "remove", "s2"]), 0)
+            parsed = nekopull.tomllib.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("show", parsed)
 
 
 if __name__ == "__main__":

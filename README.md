@@ -117,7 +117,8 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 
 | key | meaning |
 | --- | --- |
-| `media_id` | required; find it with `nekopull lookup` (`annotate` comments the title next to it) |
+| `media_id` | required; find it with `nekopull lookup` |
+| `title` | optional decorative display label shown by `nekopull list` until a poll records nekoBT's title (never used for filtering) |
 | `begin` | first episode to consider; e.g. `S03`, `S03E07`, `3x07` or an absolute number |
 
 ### `[defaults]`
@@ -228,7 +229,9 @@ start-up, so `config.toml` holds no secrets. Without a secret store the values
 stay in the file and are used as is; `--dry-run` never rewrites anything.
 
 Only `run` (not `--dry-run`), `verify`, and `daemon` resolve secrets.
-`run --dry-run`, `list`, `annotate`, and `forget` work with a locked keyring.
+`run --dry-run`, `list`, `add`, `remove`, `edit`, and `forget` work with a locked keyring.
+Note that commands that rewrite `config.toml` (`add`, `remove`, `edit`, and
+credential migration) serialize clean TOML without preserving hand-written comments.
 
 If the keyring is reset, nekopull names the missing entry — put a real value
 back in the file and `run`/`verify` will store it again.
@@ -244,7 +247,9 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, default 10), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
 | `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
-| `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
+| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (`--title`, `--fetch-title`, `--begin`, `--levels`, `--codec`, `--type`, `--resolutions`, `--groups`, `--audio`, `--subs`, `--batch`/`--no-batch`, `--private-magnet`/`--no-private-magnet`, `--hardsub`/`--no-hardsub`, `--mtl`/`--no-mtl`, `--otl`/`--no-otl`, `--subdir`, `--dry-run`) |
+| `nekopull edit MEDIA_ID [OPTIONS]` | update a configured `[[show]]` entry (`--unset KEY` removes keys back to defaults; same options as `add`) |
+| `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
 | `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT and the client |
 | `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
