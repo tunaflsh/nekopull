@@ -1961,6 +1961,43 @@ class CliTest(unittest.TestCase):
         settings = Defaults(resolutions=["1080p"], groups=["FrixySubs"])
         self.assertLess(rank(release, settings), rank(other, settings))
 
+    def test_lookup_emits_osc8_links_only_on_tty(self):
+        sample = {
+            "id": "s462",
+            "year": 2023,
+            "title": "Frieren",
+            "episodes": [],
+            "groups": [{"id": "4398244388404", "name": "9volt", "max_level": 3, "episodes": {"1": {}}, "langs": {}}],
+        }
+        buf = io.StringIO()
+        with mock.patch("nekopull._supports_hyperlinks", return_value=True), \
+                mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=True, episodes=False))
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("\x1b]8;;https://nekobt.to/media/s462\x1b\\s462  2023  Frieren\x1b]8;;\x1b\\", out)
+        self.assertIn("\x1b]8;;https://nekobt.to/groups/4398244388404\x1b\\9volt\x1b]8;;\x1b\\", out)
+
+        buf = io.StringIO()
+        with mock.patch("nekopull._supports_hyperlinks", return_value=False), \
+                mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=True, episodes=False))
+        self.assertNotIn("\x1b]8;;", buf.getvalue())
+
+        tty = SimpleNamespace(isatty=lambda: True)
+        non_tty = SimpleNamespace(isatty=lambda: False)
+        self.assertFalse(nekopull._supports_hyperlinks(non_tty))
+        with mock.patch("nekopull.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=True):
+            self.assertTrue(nekopull._supports_hyperlinks(tty))
+        with mock.patch("nekopull.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "dumb"}, clear=True):
+            self.assertFalse(nekopull._supports_hyperlinks(tty))
+        with mock.patch("nekopull.sys.platform", "win32"), mock.patch.dict(os.environ, {"WT_SESSION": "1"}, clear=True):
+            self.assertTrue(nekopull._supports_hyperlinks(tty))
+        with mock.patch("nekopull.sys.platform", "win32"), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(nekopull._supports_hyperlinks(tty))
+
     def test_annotate_writes_titles(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(

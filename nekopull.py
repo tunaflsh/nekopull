@@ -37,6 +37,7 @@ LOG = logging.getLogger("nekopull")
 
 JSON_SEARCH_URL = "https://nekobt.to/api/v1/torrents/search"
 MEDIA_URL = "https://nekobt.to/media"
+GROUPS_URL = "https://nekobt.to/groups"
 TORRENT_URL = "https://nekobt.to/torrents"
 
 # A safety net, not a real limit: a long show with many groups can need a few
@@ -2182,6 +2183,38 @@ def _format_value(value) -> str:
 _MEDIA_ID_RE = re.compile(r"^[sm]\d+$", re.IGNORECASE)
 
 
+def _supports_hyperlinks(stream=None) -> bool:
+    stream = sys.stdout if stream is None else stream
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, ValueError):
+        return False
+    if sys.platform == "win32":
+        return bool(
+            os.environ.get("WT_SESSION")
+            or os.environ.get("TERM_PROGRAM")
+            or os.environ.get("TERM")
+        )
+    return os.environ.get("TERM") != "dumb"
+
+
+def _terminal_link(text: str, url: str, *, enabled: bool | None = None) -> str:
+    if enabled is None:
+        enabled = _supports_hyperlinks()
+    if not enabled or not url:
+        return text
+    return f"\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\"
+
+
+def _format_media_line(media_id: str | None, year, title: str, *, links: bool) -> str:
+    mid = str(media_id) if media_id else "?"
+    pad = " " * max(0, 8 - len(mid))
+    text = f"{mid}  {year if year is not None else '????'}  {title}"
+    url = f"{MEDIA_URL}/{urllib.parse.quote(mid)}" if media_id else ""
+    return f"{pad}{_terminal_link(text, url, enabled=links)}"
+
+
 def _format_group_langs(langs: dict) -> str:
     parts: list[str] = []
     for key in ("fsub", "sub"):
@@ -2252,38 +2285,49 @@ def _print_media_episodes(info: dict, *, detailed: bool) -> None:
         print(f"  S{season:02d}  {span:<9}  ({aired_n}/{len(items)} aired, {avail_n} available)")
 
 
-def _print_media_groups(info: dict) -> None:
+def _print_media_groups(info: dict, *, links: bool = False) -> None:
     raw_groups = list(info.get("groups") or [])
     print("groups:")
     if not raw_groups:
         print("  (none)")
         return
-    rows: list[tuple[int, int, str, str, str]] = []
+    rows: list[tuple[int, int, str, str, str, str]] = []
     for g in raw_groups:
         name = str(g.get("name") or g.get("display_name") or "?")
+        group_id = str(g.get("id") or "")
         level = g.get("max_level")
         level_num = level if isinstance(level, int) else -1
         level_str = f"L{level}" if isinstance(level, int) else "L?"
         ep_count = len(g.get("episodes") or {})
         langs_str = _format_group_langs(g.get("langs") or {})
-        rows.append((level_num, ep_count, name, level_str, langs_str))
+        rows.append((level_num, ep_count, name, group_id, level_str, langs_str))
     rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
     width = max(len(r[2]) for r in rows)
-    for _, ep_count, name, level_str, langs_str in rows:
+    for _, ep_count, name, group_id, level_str, langs_str in rows:
+        url = f"{GROUPS_URL}/{urllib.parse.quote(group_id)}" if group_id else ""
+        pad = " " * (width - len(name))
         extra = f"  {langs_str}" if langs_str else ""
-        print(f"  {name:<{width}}  {level_str}  {ep_count:>3} ep{extra}")
+        print(f"  {_terminal_link(name, url, enabled=links)}{pad}  {level_str}  {ep_count:>3} ep{extra}")
 
 
-def _print_media_details(info: dict, *, show_episodes: bool, show_groups: bool, detailed_episodes: bool) -> None:
+def _print_media_details(
+    info: dict,
+    *,
+    show_episodes: bool,
+    show_groups: bool,
+    detailed_episodes: bool,
+    links: bool = False,
+) -> None:
     if show_episodes:
         _print_media_episodes(info, detailed=detailed_episodes)
     if show_groups:
-        _print_media_groups(info)
+        _print_media_groups(info, links=links)
 
 
 def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
     show_groups = getattr(options, "groups", False)
     show_episodes = getattr(options, "episodes", False)
+    links = _supports_hyperlinks()
     query = options.query.strip()
     if _MEDIA_ID_RE.match(query):
         try:
@@ -2291,12 +2335,13 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
         except NekobtError:
             info = None
         if info:
-            print(f"{info.get('id', '?'):>8}  {info.get('year', '????')}  {info.get('title', '')}")
+            print(_format_media_line(info.get("id"), info.get("year"), str(info.get("title") or ""), links=links))
             _print_media_details(
                 info,
                 show_episodes=show_episodes or not show_groups,
                 show_groups=show_groups or not show_episodes,
                 detailed_episodes=show_episodes,
+                links=links,
             )
             return 0
 
@@ -2305,9 +2350,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
         print(f"no media matched {options.query!r}")
         return 1
     for result in results:
-        print(
-            f"{result.get('id', '?'):>8}  {result.get('year', '????')}  {result.get('title', '')}"
-        )
+        print(_format_media_line(result.get("id"), result.get("year"), str(result.get("title") or ""), links=links))
         if show_groups or show_episodes:
             mid = str(result.get("id") or "")
             if not mid:
@@ -2323,6 +2366,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                     show_episodes=show_episodes,
                     show_groups=show_groups,
                     detailed_episodes=show_episodes and len(results) == 1 and not show_groups,
+                    links=links,
                 )
     return 0
 
