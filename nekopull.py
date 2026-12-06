@@ -100,6 +100,7 @@ class Release:
     codec: str | None = None
     video_type: str | None = None
     group: str | None = None
+    groups: tuple[str, ...] = ()
     season: int = 0
     episode: int = 0
     absolute: int | None = None
@@ -259,10 +260,12 @@ def release_from_item(
     clean, _ = split_tags(title)
     resolution = _RESOLUTION.search(clean)
 
-    group = None
-    groups = item.get("groups") or []
-    if groups:
-        group = str(groups[0].get("name") or groups[0].get("display_name") or "") or None
+    group_names = tuple(
+        name
+        for g in (item.get("groups") or [])
+        if (name := str(g.get("name") or g.get("display_name") or "").strip())
+    )
+    group = group_names[0] if group_names else None
 
     uploaded_at = int(item.get("uploaded_at") or 0)
 
@@ -353,6 +356,7 @@ def release_from_item(
         codec=_CODEC_BY_INDEX.get(item.get("video_codec")),
         video_type=_VIDEO_TYPE_BY_INDEX.get(item.get("video_type")),
         group=group,
+        groups=group_names,
         season=season,
         episode=episode,
         absolute=absolute,
@@ -622,17 +626,25 @@ def api_key_valid(apikey: str) -> bool:
     return not answer.get("error")
 
 
-def media_title(apikey: str, media_id: str) -> str | None:
-    """The title nekoBT uses for a media id."""
+def media_info(apikey: str, media_id: str) -> dict | None:
+    """Full nekoBT media record (title, episodes, groups) for a media id."""
     payload = http_get(
         f"https://nekobt.to/api/v1/media/{urllib.parse.quote(str(media_id))}",
         headers=_auth(apikey),
     )
     try:
-        data = json.loads(payload).get("data") or {}
+        answer = json.loads(payload)
     except json.JSONDecodeError:
         return None
-    return data.get("title")
+    if answer.get("error"):
+        return None
+    return answer.get("data") or None
+
+
+def media_title(apikey: str, media_id: str) -> str | None:
+    """The title nekoBT uses for a media id."""
+    data = media_info(apikey, media_id)
+    return data.get("title") if data else None
 
 
 def lookup_media(query: str, *, limit: int = 5) -> list[dict]:
@@ -1779,7 +1791,14 @@ def rank(release: Release, settings: Defaults) -> tuple:
     Each configured list doubles as a preference order, so the first entry wins
     a tie. Anything still tied falls back to feed order, i.e. the newest release.
     """
-    group_rank = _preference((release.group or "").lower(), [group.lower() for group in settings.groups])
+    order = [group.lower() for group in settings.groups]
+    release_groups = release.groups or ((release.group,) if release.group else ())
+    if not order:
+        group_rank = 0
+    elif release_groups:
+        group_rank = min(_preference(name.lower(), order) for name in release_groups)
+    else:
+        group_rank = len(order)
     level = release.level if release.level is not None else -1
     return (
         group_rank,
@@ -2160,7 +2179,127 @@ def _format_value(value) -> str:
     return str(value)
 
 
-def command_lookup(options: argparse.Namespace) -> int:
+_MEDIA_ID_RE = re.compile(r"^[sm]\d+$", re.IGNORECASE)
+
+
+def _format_group_langs(langs: dict) -> str:
+    parts: list[str] = []
+    for key in ("fsub", "sub"):
+        codes = [str(code) for code in (langs.get(key) or []) if code]
+        if not codes:
+            continue
+        shown = ", ".join(codes[:4])
+        if len(codes) > 4:
+            shown += f" (+{len(codes) - 4})"
+        parts.append(f"{key}: {shown}")
+    return "; ".join(parts)
+
+
+def _episode_group_counts(info: dict) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for entry in info.get("groups") or []:
+        for ep_id in entry.get("episodes") or {}:
+            key = str(ep_id)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _print_media_episodes(info: dict, *, detailed: bool) -> None:
+    episodes = list(info.get("episodes") or [])
+    print("episodes:")
+    if not episodes:
+        print("  (none)")
+        return
+    counts = _episode_group_counts(info)
+    now = datetime.now(timezone.utc)
+    ordered = sorted(
+        episodes,
+        key=lambda ep: (
+            int(ep.get("season") or 0) == 0,
+            int(ep.get("season") or 0),
+            int(ep.get("episode") or 0),
+        ),
+    )
+    if detailed:
+        for ep in ordered:
+            season = int(ep.get("season") or 0)
+            number = int(ep.get("episode") or 0)
+            air = _parse_air(ep.get("airDateUtc"))
+            date_str = air.strftime("%Y-%m-%d") if air else "TBA"
+            count = counts.get(str(ep.get("id")), 0)
+            if count > 0:
+                status = f"{count} {'group' if count == 1 else 'groups'}"
+            elif _aired(ep, now):
+                status = "no releases"
+            else:
+                status = "unaired"
+            abs_num = ep.get("absolute")
+            abs_col = f"  #{abs_num:<4}" if abs_num else ""
+            title = str(ep.get("title") or "")
+            title_col = f"  {title}" if title else ""
+            print(f"  S{season:02d}E{number:02d}{abs_col}  {date_str:<10}  {status:<11}{title_col}")
+        return
+    by_season: dict[int, list[dict]] = {}
+    for ep in ordered:
+        by_season.setdefault(int(ep.get("season") or 0), []).append(ep)
+    for season in sorted(by_season, key=lambda s: (s == 0, s)):
+        items = by_season[season]
+        nums = [int(ep.get("episode") or 0) for ep in items]
+        lo, hi = min(nums), max(nums)
+        span = f"E{lo:02d}" if lo == hi else f"E{lo:02d}-E{hi:02d}"
+        aired_n = sum(1 for ep in items if _aired(ep, now))
+        avail_n = sum(1 for ep in items if counts.get(str(ep.get("id")), 0) > 0)
+        print(f"  S{season:02d}  {span:<9}  ({aired_n}/{len(items)} aired, {avail_n} available)")
+
+
+def _print_media_groups(info: dict) -> None:
+    raw_groups = list(info.get("groups") or [])
+    print("groups:")
+    if not raw_groups:
+        print("  (none)")
+        return
+    rows: list[tuple[int, int, str, str, str]] = []
+    for g in raw_groups:
+        name = str(g.get("name") or g.get("display_name") or "?")
+        level = g.get("max_level")
+        level_num = level if isinstance(level, int) else -1
+        level_str = f"L{level}" if isinstance(level, int) else "L?"
+        ep_count = len(g.get("episodes") or {})
+        langs_str = _format_group_langs(g.get("langs") or {})
+        rows.append((level_num, ep_count, name, level_str, langs_str))
+    rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
+    width = max(len(r[2]) for r in rows)
+    for _, ep_count, name, level_str, langs_str in rows:
+        extra = f"  {langs_str}" if langs_str else ""
+        print(f"  {name:<{width}}  {level_str}  {ep_count:>3} ep{extra}")
+
+
+def _print_media_details(info: dict, *, show_episodes: bool, show_groups: bool, detailed_episodes: bool) -> None:
+    if show_episodes:
+        _print_media_episodes(info, detailed=detailed_episodes)
+    if show_groups:
+        _print_media_groups(info)
+
+
+def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
+    show_groups = getattr(options, "groups", False)
+    show_episodes = getattr(options, "episodes", False)
+    query = options.query.strip()
+    if _MEDIA_ID_RE.match(query):
+        try:
+            info = media_info(apikey, query.lower())
+        except NekobtError:
+            info = None
+        if info:
+            print(f"{info.get('id', '?'):>8}  {info.get('year', '????')}  {info.get('title', '')}")
+            _print_media_details(
+                info,
+                show_episodes=show_episodes or not show_groups,
+                show_groups=show_groups or not show_episodes,
+                detailed_episodes=show_episodes,
+            )
+            return 0
+
     results = lookup_media(options.query, limit=options.limit)
     if not results:
         print(f"no media matched {options.query!r}")
@@ -2169,6 +2308,22 @@ def command_lookup(options: argparse.Namespace) -> int:
         print(
             f"{result.get('id', '?'):>8}  {result.get('year', '????')}  {result.get('title', '')}"
         )
+        if show_groups or show_episodes:
+            mid = str(result.get("id") or "")
+            if not mid:
+                continue
+            try:
+                info = media_info(apikey, mid)
+            except NekobtError as exc:
+                LOG.warning("%s: %s", mid, exc)
+                continue
+            if info:
+                _print_media_details(
+                    info,
+                    show_episodes=show_episodes,
+                    show_groups=show_groups,
+                    detailed_episodes=show_episodes and len(results) == 1 and not show_groups,
+                )
     return 0
 
 
@@ -2345,7 +2500,7 @@ _COMPLETIONS = {
     "global": ["--config", "--version", "-v", "--verbose", "--log-file", "--log-backups"],
     "commands": {
         "run": ["--dry-run", "--show"],
-        "lookup": ["--limit"],
+        "lookup": ["--limit", "--groups", "--episodes"],
         "list": ["--episodes"],
         "annotate": ["--dry-run"],
         "forget": ["--episode", "--dry-run"],
@@ -2630,10 +2785,6 @@ _nekopull() {
         _nekopull_shows
         return
     fi
-    if [[ $prev == --episodes || $cur == --episodes=* ]]; then
-        _nekopull_shows
-        return
-    fi
     if [[ $prev == --episode || $cur == --episode=* ]]; then
         ids=(${(f)"$(_nekopull_episodes)"})
         if (( $#ids )); then
@@ -2675,6 +2826,10 @@ _nekopull() {
     done
     if [[ -z $cmd ]]; then
         compadd -- @NAMES@ @GLOBALS@
+        return
+    fi
+    if [[ $cmd == list && ($prev == --episodes || $cur == --episodes=*) ]]; then
+        _nekopull_shows
         return
     fi
     if [[ $cur == -* ]]; then
@@ -2943,12 +3098,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.set_defaults(func=command_run)
 
-    lookup = subparsers.add_parser("lookup", help="resolve a title to show ids")
-    lookup.add_argument("query")
+    lookup = subparsers.add_parser("lookup", help="resolve a title to show ids, groups, and episodes")
+    lookup.add_argument("query", help="show title or media id (e.g. s462)")
     lookup.add_argument(
         "--limit", type=int, default=5, help="maximum results (default 5)"
     )
-    lookup.set_defaults(func=lambda config, options: command_lookup(options))
+    lookup.add_argument(
+        "--groups", action="store_true", help="list release groups for matching show(s)"
+    )
+    lookup.add_argument(
+        "--episodes", action="store_true", help="list available episodes for matching show(s)"
+    )
+    lookup.set_defaults(
+        func=lambda config, options: command_lookup(options, apikey=config.apikey if config else "")
+    )
 
     listing = subparsers.add_parser("list", help="print configured shows")
     listing.add_argument(

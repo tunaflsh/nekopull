@@ -1861,6 +1861,106 @@ class CliTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(nekopull.command_lookup(options), 1)
 
+    def test_lookup_media_id_shows_episodes_and_groups(self):
+        sample = {
+            "id": "s462",
+            "year": 2023,
+            "title": "Frieren: Beyond Journey's End",
+            "episodes": [
+                {
+                    "id": 101,
+                    "season": 1,
+                    "episode": 1,
+                    "absolute": 1,
+                    "title": "The Journey's End",
+                    "airDateUtc": "2023-09-29T14:00:00Z",
+                },
+                {
+                    "id": 102,
+                    "season": 1,
+                    "episode": 2,
+                    "absolute": 2,
+                    "title": "Future Ep",
+                    "airDateUtc": "2099-01-01T00:00:00Z",
+                },
+            ],
+            "groups": [
+                {
+                    "name": "9volt",
+                    "max_level": 3,
+                    "episodes": {"101": {"level": 3}},
+                    "langs": {"fsub": ["en"], "sub": []},
+                },
+                {
+                    "name": "toonshub",
+                    "max_level": 0,
+                    "episodes": {"101": {"level": 0}},
+                    "langs": {"fsub": [], "sub": ["en", "ja", "fr-fr", "de", "es-419"]},
+                },
+            ],
+        }
+        buf = io.StringIO()
+        with mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="S462", limit=5, groups=False, episodes=False))
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("s462  2023  Frieren: Beyond Journey's End", out)
+        self.assertIn("S01  E01-E02    (1/2 aired, 1 available)", out)
+        self.assertIn("9volt     L3    1 ep  fsub: en", out)
+        self.assertIn("toonshub  L0    1 ep  sub: en, ja, fr-fr, de (+1)", out)
+
+        buf = io.StringIO()
+        with mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=False, episodes=True))
+        self.assertEqual(code, 0)
+        ep_out = buf.getvalue()
+        self.assertIn("S01E01  #1     2023-09-29  2 groups     The Journey's End", ep_out)
+        self.assertIn("S01E02  #2     2099-01-01  unaired      Future Ep", ep_out)
+        self.assertNotIn("groups:", ep_out)
+
+    def test_lookup_query_with_groups_and_id_fallback(self):
+        sample = {
+            "id": "s1",
+            "year": 2025,
+            "title": "One",
+            "episodes": [],
+            "groups": [{"name": "erai-raws", "max_level": 1, "episodes": {"1": {}}, "langs": {}}],
+        }
+        buf = io.StringIO()
+        with mock.patch("nekopull.lookup_media", return_value=[{"id": "s1", "year": 2025, "title": "One"}]), \
+                mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="one", limit=5, groups=True, episodes=False))
+        self.assertEqual(code, 0)
+        self.assertIn("erai-raws", buf.getvalue())
+        self.assertNotIn("episodes:", buf.getvalue())
+
+        # An m-prefixed search term like "m3" falls back to title search when /media/m3 fails.
+        buf = io.StringIO()
+        with mock.patch("nekopull.media_info", side_effect=nekopull.NekobtError("HTTP 404")), \
+                mock.patch("nekopull.lookup_media", return_value=[{"id": "s9", "year": 2024, "title": "M3"}]), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="m3", limit=5, groups=False, episodes=False))
+        self.assertEqual(code, 0)
+        self.assertIn("s9", buf.getvalue())
+
+    def test_joint_release_groups_matched_for_ranking(self):
+        item = {
+            "title": "Show S01E01 1080p",
+            "infohash": "a" * 40,
+            "groups": [
+                {"name": "himejoshi", "display_name": "Himejoshi"},
+                {"name": "frixysubs", "display_name": "FrixySubs"},
+            ],
+        }
+        release = nekopull.release_from_item(item, {})
+        self.assertEqual(release.groups, ("himejoshi", "frixysubs"))
+        other = make_release(group="other")
+        settings = Defaults(resolutions=["1080p"], groups=["FrixySubs"])
+        self.assertLess(rank(release, settings), rank(other, settings))
+
     def test_annotate_writes_titles(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(

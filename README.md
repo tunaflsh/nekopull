@@ -128,7 +128,7 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 | `codec` | any | accepted codecs: `h264`, `h265`, `av1`, `vp9`, `mpeg2`, `xvid`, `wmv`, `vc1`; a string or a list |
 | `type` | any | release type, e.g. `web_dl`, `bd_remux`, `dvd_raw`; a string or a list |
 | `resolutions` | `["1080p"]` | accepted resolutions (`2160p`, `1440p`, `1080p`, `720p`, `576p`, `480p`), read from the title; `[]` accepts any |
-| `groups` | `[]` | release groups to prefer (a preference, not a filter) |
+| `groups` | `[]` | canonical group names to prefer, case-insensitive, including joint releases (a preference, not a filter; find with `nekopull lookup MEDIA_ID`) |
 | `batch` | `false` | accept season batches, tracked per season |
 | `private_magnet` | `true` | hand over your private magnet when available (falls back to public without `apikey`) |
 | `subdir` | `false` | download into a per-show subdirectory (`true`/`false` here; `[[show]]` also accepts a folder name) |
@@ -241,7 +241,7 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull run --dry-run` | report only, add nothing |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
 | `nekopull daemon` | poll continuously and watch the config (`--interval VALUE`, `--dry-run`) |
-| `nekopull lookup TEXT` | find show ids (`--limit N`, default 5) |
+| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, default 5), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
 | `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |
