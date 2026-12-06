@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 LOG = logging.getLogger("nekopull")
 
