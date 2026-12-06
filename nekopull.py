@@ -191,12 +191,8 @@ def split_tags(title: str) -> tuple[str, dict]:
     return title[: match.start()].strip(), tags
 
 
-def parse_episode(title: str) -> tuple[int, int, bool]:
-    """Return ``(season, episode, proper)``; season is 0 when unknown.
-
-    Patterns are tried most-specific first. Bare numbers are deliberately not
-    accepted: with no name to anchor on, "1080p" or "H.264" would match.
-    """
+def _parse_episode_parts(title: str) -> tuple[int | None, int, bool]:
+    """Return ``(season, episode, proper)``; season is None when title has no season."""
     match = _EP_SXXEYY.search(title)
     if match:
         return int(match.group(1)), int(match.group(2)), bool(match.group(3))
@@ -205,11 +201,21 @@ def parse_episode(title: str) -> tuple[int, int, bool]:
         return int(match.group(1)), int(match.group(2)), bool(match.group(3))
     match = _EP_PREFIXED.search(title)
     if match:
-        return 0, int(match.group(1)), bool(match.group(2))
+        return None, int(match.group(1)), bool(match.group(2))
     match = _EP_DASH.search(title)
     if match:
-        return 0, int(match.group(1)), bool(match.group(2))
-    return 0, 0, False
+        return None, int(match.group(1)), bool(match.group(2))
+    return None, 0, False
+
+
+def parse_episode(title: str) -> tuple[int, int, bool]:
+    """Return ``(season, episode, proper)``; season is 0 when unknown.
+
+    Patterns are tried most-specific first. Bare numbers are deliberately not
+    accepted: with no name to anchor on, "1080p" or "H.264" would match.
+    """
+    season, episode, proper = _parse_episode_parts(title)
+    return (0 if season is None else season), episode, proper
 
 
 def _parse_air(value) -> datetime | None:
@@ -313,11 +319,14 @@ def release_from_item(
                 title,
                 raw_episode_ids,
             )
-        raw_season, raw_episode, _ = parse_episode(clean)
-        if raw_season == 0 and raw_episode > 0:
+        raw_season, raw_episode, _ = _parse_episode_parts(clean)
+        was_absolute = raw_season is None and raw_episode > 0
+        if was_absolute:
             absolute = raw_episode
-        was_absolute = raw_season == 0 and raw_episode > 0
-        season, episode = _normalise_fallback(raw_season, raw_episode, episodes)
+            season, episode = _normalise_fallback(0, raw_episode, episodes)
+        else:
+            season = 0 if raw_season is None else raw_season
+            episode = raw_episode
         episode_source = "title" if episode > 0 else ""
         entry = by_pair.get((season, episode))
         if entry is not None:
@@ -333,7 +342,7 @@ def release_from_item(
             "unmapped torrent %s (%s): title S%02dE%02d -> S%02dE%02d, aired=%s%s",
             infohash[:8],
             title,
-            raw_season,
+            0 if raw_season is None else raw_season,
             raw_episode,
             season,
             episode,
@@ -868,7 +877,10 @@ def _begin_value(path: Path, where: str, value) -> tuple[int, int] | int | None:
 def _video_type_list(path: Path, where: str, value) -> list[str] | None:
     if value is None:
         return None
-    requested = [_slug(item) for item in _as_list(value)]
+    raw_items = _as_list(value)
+    if any(not isinstance(item, str) for item in raw_items):
+        raise ConfigError(f"{path}: {where} `type` entries must be strings")
+    requested = [_slug(item) for item in raw_items]
     by_slug = {_slug(name): name for name in _VIDEO_TYPES}
     unknown = [item for item in requested if item not in by_slug]
     if unknown:
@@ -882,7 +894,10 @@ def _video_type_list(path: Path, where: str, value) -> list[str] | None:
 def _language_list(path: Path, where: str, value, key: str) -> list[str] | None:
     if value is None:
         return None
-    languages = [str(item).strip().lower() for item in _as_list(value)]
+    raw_items = _as_list(value)
+    if any(not isinstance(item, str) for item in raw_items):
+        raise ConfigError(f"{path}: {where} `{key}` entries must be strings")
+    languages = [item.strip().lower() for item in raw_items]
     unknown = [code for code in languages if code not in _LANGUAGES]
     if unknown:
         raise ConfigError(
@@ -978,7 +993,10 @@ def _group_list(path: Path, where: str, value) -> list[str] | None:
 def _codec_list(path: Path, where: str, value) -> list[str] | None:
     if value is None:
         return None
-    codecs = [str(item).lower() for item in _as_list(value)]
+    raw_items = _as_list(value)
+    if any(not isinstance(item, str) for item in raw_items):
+        raise ConfigError(f"{path}: {where} `codec` entries must be strings")
+    codecs = [item.lower() for item in raw_items]
     unknown = [codec for codec in codecs if codec not in _CODECS]
     if unknown:
         raise ConfigError(
@@ -1001,6 +1019,8 @@ def load_config(
             raw = tomllib.load(handle)
     except FileNotFoundError:
         raise ConfigError(f"config not found: {path}") from None
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from None
 
@@ -1011,33 +1031,11 @@ def load_config(
             f" (known: {', '.join(sorted(_TOP_LEVEL_KEYS))})"
         )
 
-    stash = migrate and secret_store_available()
-    secrets = {} if cache is None else cache
-    stubbed: list[str] = []
-    apikey = _credential(
-        path,
-        raw,
-        "apikey",
-        "apikey",
-        stash=stash,
-        stubbed=stubbed,
-        cache=secrets,
-        resolve=resolve,
-    )
-    backend = _secret_backend_name()
-    if not apikey and str(raw.get("apikey")) in _SECRET_STUBS:
-        apikey_source = f"{backend} (not read)"
-    elif not apikey:
-        apikey_source = "none (anonymous)"
-    elif str(raw.get("apikey")) in _SECRET_STUBS:
-        apikey_source = f"{backend} ({SECRET_SERVICE}/{SECRET_APIKEY})"
-    elif "apikey" in stubbed:
-        apikey_source = f"{backend} (migrated)"
-    else:
-        apikey_source = "config file"
-
+    defaults_raw = raw.get("defaults", {})
+    if not isinstance(defaults_raw, dict):
+        raise ConfigError(f"{path}: [defaults] must be a table")
     defaults = Defaults()
-    for key, value in raw.get("defaults", {}).items():
+    for key, value in defaults_raw.items():
         if key not in _DEFAULT_KEYS:
             raise ConfigError(f"{path}: unknown defaults key `{key}`")
         if key == "levels":
@@ -1071,17 +1069,20 @@ def load_config(
         else:
             setattr(defaults, key, value)
 
+    shows_raw = raw.get("show", [])
+    if not isinstance(shows_raw, list) or any(not isinstance(entry, dict) for entry in shows_raw):
+        raise ConfigError(f"{path}: [[show]] entries must be tables")
     shows: list[Show] = []
-    for index, entry in enumerate(raw.get("show", []), start=1):
+    for index, entry in enumerate(shows_raw, start=1):
         unknown = set(entry) - _SHOW_KEYS
         if unknown:
             raise ConfigError(
                 f"{path}: show #{index} has unknown keys: {', '.join(sorted(unknown))}"
             )
         media_id = entry.get("media_id")
-        if not media_id:
+        if not isinstance(media_id, str) or not media_id:
             raise ConfigError(f"{path}: show #{index} is missing `media_id`")
-        if re.search(r"\s", str(media_id)):
+        if re.search(r"\s", media_id):
             # completion reads ids as tab-separated records, and argparse takes
             # them as bare words, so an id may not contain whitespace.
             raise ConfigError(
@@ -1094,7 +1095,7 @@ def load_config(
                 )
         shows.append(
             Show(
-                media_id=str(media_id),
+                media_id=media_id,
                 levels=_level_list(path, f"show #{index}", entry.get("levels")),
                 codecs=_codec_list(path, f"show #{index}", entry.get("codec")),
                 video_types=_video_type_list(path, f"show #{index}", entry.get("type")),
@@ -1115,23 +1116,71 @@ def load_config(
         raise ConfigError(f"{path}: no [[show]] entries")
 
     client_raw = raw.get("client", {})
+    if not isinstance(client_raw, dict):
+        raise ConfigError(f"{path}: [client] must be a table")
     unknown = set(client_raw) - _CLIENT_KEYS
     if unknown:
         raise ConfigError(f"{path}: unknown client keys: {', '.join(sorted(unknown))}")
     client_type = client_raw.get("type", DEFAULT_CLIENT_TYPE)
-    if client_type not in CLIENTS:
+    if not isinstance(client_type, str) or client_type not in CLIENTS:
         raise ConfigError(
             f"{path}: unsupported client `{client_type}` (known: {', '.join(sorted(CLIENTS))})"
         )
+    client_url = client_raw.get("url", DEFAULT_CLIENT_URL)
+    if not isinstance(client_url, str) or not client_url.startswith(("http://", "https://")):
+        raise ConfigError(f"{path}: [client] `url` must be an http:// or https:// URL")
     download_dir_raw = client_raw.get("download_dir")
     if download_dir_raw is not None and not isinstance(download_dir_raw, str):
         raise ConfigError(f"{path}: [client] `download_dir` must be a string")
     download_dir = (
         (download_dir_raw.strip() or None) if isinstance(download_dir_raw, str) else None
     )
+
+    interval = raw.get("interval", "1d")
+    if not isinstance(interval, str):
+        raise ConfigError(f"{path}: `interval` must be a string")
+    _parse_interval(interval)  # validated here so a typo fails at load
+
+    state_raw = raw.get("state_path", STATE_PATH)
+    if not isinstance(state_raw, (str, Path)):
+        raise ConfigError(f"{path}: `state_path` must be a string")
+    # Default to the state directory, not next to the config: the state is
+    # not portable between machines and must survive a reboot.
+    state_path = Path(state_raw).expanduser()
+
+    for table, cred_key in ((raw, "apikey"), (client_raw, "username"), (client_raw, "password")):
+        val = table.get(cred_key)
+        if val is not None and not isinstance(val, str):
+            raise ConfigError(f"{path}: `{cred_key}` must be a string")
+
+    stash = migrate and secret_store_available()
+    secrets = {} if cache is None else cache
+    stubbed: list[str] = []
+    apikey = _credential(
+        path,
+        raw,
+        "apikey",
+        "apikey",
+        stash=stash,
+        stubbed=stubbed,
+        cache=secrets,
+        resolve=resolve,
+    )
+    backend = _secret_backend_name()
+    if not apikey and str(raw.get("apikey")) in _SECRET_STUBS:
+        apikey_source = f"{backend} (not read)"
+    elif not apikey:
+        apikey_source = "none (anonymous)"
+    elif str(raw.get("apikey")) in _SECRET_STUBS:
+        apikey_source = f"{backend} ({SECRET_SERVICE}/{SECRET_APIKEY})"
+    elif "apikey" in stubbed:
+        apikey_source = f"{backend} (migrated)"
+    else:
+        apikey_source = "config file"
+
     client = ClientConfig(
         type=client_type,
-        url=client_raw.get("url", DEFAULT_CLIENT_URL),
+        url=client_url,
         username=_credential(
             path,
             client_raw,
@@ -1160,12 +1209,6 @@ def load_config(
             " replace them with the stub by hand"
         )
 
-    interval = str(raw.get("interval", "1d"))
-    _parse_interval(interval)  # validated here so a typo fails at load
-
-    # Default to the XDG state directory, not next to the config: the state is
-    # not portable between machines and must survive a reboot.
-    state_path = Path(raw.get("state_path", STATE_PATH)).expanduser()
     return Config(
         apikey,
         apikey_source,
@@ -1198,7 +1241,8 @@ def _credential(
         if required:
             raise ConfigError(f"{path}: `{key}` is required")
         return ""
-    value = str(value)
+    if not isinstance(value, str):
+        raise ConfigError(f"{path}: `{key}` must be a string")
     if value in _SECRET_STUBS:
         if not resolve:
             return ""  # this command has no use for the secret
@@ -1294,7 +1338,7 @@ def _wincred_read(name: str) -> str | None:
         text = raw.decode("utf-16-le", errors="replace").rstrip("\x00")
     else:
         text = raw.decode("utf-8", errors="replace").rstrip("\x00")
-    return text.strip() or None
+    return text or None
 
 
 def _wincred_store(name: str, value: str) -> bool:
@@ -1350,7 +1394,7 @@ def read_secret(name: str) -> str | None:
         return None
     if result.returncode != 0:
         return None
-    return result.stdout.strip() or None
+    return result.stdout.removesuffix("\n").removesuffix("\r") or None
 
 
 def store_secret(name: str, value: str) -> bool:
@@ -1385,8 +1429,8 @@ def store_secret(name: str, value: str) -> bool:
 
 
 _TOML_STRING = (
-    r'(?:"""(?:[^"\\]|\\.|"(?!""))*"""'
-    r"|'''(?:[^']|'(?!''))*'''"
+    r'(?:"""(?:[^"\\]|\\.|"(?!""))*"{3,5}'
+    r"|'''(?:[^']|'(?!''))*'{3,5}"
     r'|"(?:[^"\\\n]|\\.)*"'
     r"|'[^'\n]*')"
 )
@@ -2003,7 +2047,10 @@ def _parse_interval(value: str) -> int:
     match = _INTERVAL.match(str(value))
     if not match:
         raise ConfigError(f"interval must look like 30m, 1h or 1d (got {value!r})")
-    return int(match.group(1)) * _INTERVAL_SECONDS[match.group(2)]
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ConfigError(f"interval must be greater than zero (got {value!r})")
+    return amount * _INTERVAL_SECONDS[match.group(2)]
 
 
 def _is_windows_path(path: str) -> bool:
@@ -2787,7 +2834,7 @@ _nekopull_shows() {
     local -a ids shows cand
     local -A titles
     local id title
-    while IFS=$'\t' read -r id title; do
+    while IFS=$'\t' read -r id title _; do
         [[ -n $id ]] && titles[$id]=$title
     done < <(_nekopull_list)
     ids=(${(f)"$(_nekopull_ids)"})

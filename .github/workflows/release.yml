@@ -43,7 +43,7 @@ jobs:
           $generatedCfg = Join-Path $env:APPDATA "nekopull\config.toml"
           if (Test-Path $generatedCfg) { Remove-Item $generatedCfg -Force }
 
-          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/CURRENTUSER", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
 
           if (-not (Test-Path $generatedCfg)) { throw "Expected installer to generate $generatedCfg" }
@@ -81,6 +81,7 @@ jobs:
           $version = python -c "import nekopull; print(nekopull.__version__)"
           $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
           $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne "v$version") { throw "Tag $tag does not match nekopull.__version__ ($version)" }
           $PSNativeCommandUseErrorActionPreference = $false
           gh release view $tag 2>$null
           $exists = ($LASTEXITCODE -eq 0)

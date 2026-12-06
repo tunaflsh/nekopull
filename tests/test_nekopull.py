@@ -554,7 +554,10 @@ class ConfigTest(unittest.TestCase):
     def test_config_comments_are_never_parsed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
-                tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"  # Canonical One\n'
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"  # Canonical One\n',
             )
             config = load_config(path, migrate=False)
             self.assertFalse(hasattr(config, "annotations"))
@@ -565,10 +568,14 @@ class ConfigTest(unittest.TestCase):
 
     def test_list_falls_back_to_the_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
+            path = write_config(
+                tmp,
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"\n',
+            )
             buffer = io.StringIO()
-            with mock.patch("nekopull.media_title", side_effect=nekopull.NekobtError("down")), \
-                    contextlib.redirect_stdout(buffer):
+            with contextlib.redirect_stdout(buffer):
                 self.assertEqual(nekopull.command_list(load_config(path, migrate=False)), 0)
             self.assertIn("s1", buffer.getvalue())
 
@@ -623,7 +630,9 @@ class ConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
                 tmp,
-                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"  # Canonical One\n'
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"  # Canonical One\n'
                 'type = ["web_dl"]\n'
                 'batch = true\nbegin = "S01E05"\n',
             )
@@ -814,7 +823,9 @@ class ConfigTest(unittest.TestCase):
 
             shown = write_config(
                 tmp,
-                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nsubdir = "Custom Show"\n',
+                'apikey = "k"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"\nsubdir = "Custom Show"\n',
             )
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
@@ -2149,7 +2160,12 @@ class CliTest(unittest.TestCase):
 
     def test_list_never_asks_for_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"  # One\n')
+            path = write_config(
+                tmp,
+                'apikey = "libsecret"\n'
+                f'state_path = {json.dumps(str(Path(tmp) / "state.db"))}\n\n'
+                '[[show]]\nmedia_id = "s1"  # One\n',
+            )
             buffer = io.StringIO()
             with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
                     contextlib.redirect_stdout(buffer):
@@ -2589,6 +2605,131 @@ class AuditFixesTest(unittest.TestCase):
         self.assertIn("local prefix=${cur%%=*}", zsh_script)
         self.assertIn("compset -P '*='", zsh_script)
         self.assertIn("[[ -z $title || $title == $id ]]", zsh_script)
+        self.assertIn("while IFS=$'\\t' read -r id title _; do", zsh_script)
+
+    def test_unmapped_special_s00_does_not_hijack_season_one(self):
+        episodes = {
+            "ep1": {
+                "id": 1,
+                "season": 1,
+                "episode": 1,
+                "absolute": 1,
+                "airDateUtc": "2020-01-01T00:00:00Z",
+            },
+            "sp1": {
+                "id": 2,
+                "season": 0,
+                "episode": 1,
+                "absolute": None,
+                "airDateUtc": "2020-01-08T00:00:00Z",
+            },
+        }
+        rel = nekopull.release_from_item(
+            {"title": "[Group] Show S00E01 1080p.mkv", "infohash": "a" * 40},
+            episodes,
+        )
+        self.assertEqual((rel.season, rel.episode), (0, 1))
+        rel_cross = nekopull.release_from_item(
+            {"title": "[Group] Show 0x01 1080p.mkv", "infohash": "b" * 40},
+            episodes,
+        )
+        self.assertEqual((rel_cross.season, rel_cross.episode), (0, 1))
+
+    def test_load_config_wraps_os_error_as_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                load_config(tmp, migrate=False)
+
+    def test_load_config_validates_before_migrating_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_shows = write_config(tmp, 'apikey = "plain"\n')
+            with mock.patch("nekopull.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.store_secret") as store:
+                with self.assertRaises(ConfigError):
+                    load_config(no_shows, migrate=True)
+            store.assert_not_called()
+
+            bad_interval = write_config(
+                tmp, 'apikey = "plain"\ninterval = "0m"\n\n[[show]]\nmedia_id = "s1"\n'
+            )
+            with mock.patch("nekopull.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.store_secret") as store:
+                with self.assertRaises(ConfigError):
+                    load_config(bad_interval, migrate=True)
+            store.assert_not_called()
+            self.assertIn('apikey = "plain"', bad_interval.read_text(encoding="utf-8"))
+
+    def test_secret_reads_preserve_boundary_whitespace(self):
+        with mock.patch("nekopull.sys.platform", "linux"), \
+                mock.patch("nekopull.secret_tool_available", return_value=True), \
+                mock.patch(
+                    "nekopull.subprocess.run",
+                    return_value=SimpleNamespace(returncode=0, stdout="  p@ss  \n", stderr=""),
+                ):
+            self.assertEqual(nekopull.read_secret("client-password"), "  p@ss  ")
+
+        raw = "  w@ss  ".encode("utf-16-le")
+        buf = (ctypes.c_ubyte * len(raw))(*raw)
+        cred = nekopull._CREDENTIALW(
+            Type=nekopull._CRED_TYPE_GENERIC,
+            TargetName="nekopull/client-password",
+            CredentialBlobSize=len(raw),
+            CredentialBlob=buf,
+            UserName="client-password",
+        )
+
+        class FakeDll:
+            def CredReadW(self, _target, _cred_type, _flags, out_ptr):  # noqa: N802
+                out_ptr._obj.contents = cred
+                return 1
+
+            def CredFree(self, _ptr):  # noqa: N802
+                pass
+
+        with mock.patch("nekopull.sys.platform", "win32"), \
+                mock.patch("nekopull._wincred_dll", return_value=FakeDll()):
+            self.assertEqual(nekopull._wincred_read("client-password"), "  w@ss  ")
+
+    def test_zero_interval_rejected(self):
+        for bad in ("0s", "0m", "0h", "0d"):
+            with self.assertRaises(ConfigError):
+                nekopull._parse_interval(bad)
+
+    def test_stub_config_four_quote_multiline_and_non_string_credential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(tmp, 'apikey = """foo""""\n\n[[show]]\nmedia_id = "s1"\n')
+            with mock.patch("nekopull.sys.platform", "linux"), \
+                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+                    mock.patch(
+                        "nekopull.subprocess.run",
+                        return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+                    ):
+                cfg = load_config(path)
+            self.assertEqual(cfg.apikey, 'foo"')
+            self.assertEqual(load_config(path, migrate=False, resolve=False).apikey, "")
+
+            non_str = write_config(
+                tmp, 'apikey = "k"\n\n[client]\npassword = 123456\n\n[[show]]\nmedia_id = "s1"\n'
+            )
+            with mock.patch("nekopull.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.store_secret") as store:
+                with self.assertRaises(ConfigError):
+                    load_config(non_str, migrate=True)
+            store.assert_not_called()
+
+    def test_load_config_rejects_wrong_toml_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_configs = [
+                'defaults = 1\n\n[[show]]\nmedia_id = "s1"\n',
+                'show = [123]\n',
+                'apikey = "k"\n\n[defaults]\ntype = 123\n\n[[show]]\nmedia_id = "s1"\n',
+                'apikey = "k"\nstate_path = 123\n\n[[show]]\nmedia_id = "s1"\n',
+                'apikey = "k"\n\n[client]\nurl = "localhost"\n\n[[show]]\nmedia_id = "s1"\n',
+            ]
+            for body in bad_configs:
+                path = write_config(tmp, body)
+                with self.assertRaises(ConfigError, msg=body):
+                    load_config(path, migrate=False)
 
 
 class ClientRegistryTest(unittest.TestCase):

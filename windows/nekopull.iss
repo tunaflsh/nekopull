@@ -13,7 +13,6 @@ DefaultDirName={autopf}\nekopull
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
@@ -37,7 +36,7 @@ Source: "..\config.example.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "nekopull"; ValueData: """{app}\nekopullw.exe"" daemon"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "nekopull"; ValueData: """{app}\nekopullw.exe"" daemon"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{userappdata}\nekopull\config.toml"; Description: "Open config.toml to add shows"; Flags: postinstall shellexec skipifsilent nowait; Check: ConfigFileExists
@@ -229,14 +228,37 @@ begin
     Result := (not WizardIsTaskSelected('createconfig')) or ConfigFileExists;
 end;
 
+function ValidInterval(const Value: string): Boolean;
+var
+  S, NumPart, Suffix: string;
+  I: Integer;
+begin
+  Result := False;
+  S := Trim(LowerCase(Value));
+  if Length(S) < 2 then
+    exit;
+  Suffix := Copy(S, Length(S), 1);
+  if (Suffix <> 's') and (Suffix <> 'm') and (Suffix <> 'h') and (Suffix <> 'd') then
+    exit;
+  NumPart := Trim(Copy(S, 1, Length(S) - 1));
+  if NumPart = '' then
+    exit;
+  for I := 1 to Length(NumPart) do
+  begin
+    if (NumPart[I] < '0') or (NumPart[I] > '9') then
+      exit;
+  end;
+  Result := StrToIntDef(NumPart, 0) > 0;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
   if CurPageID = DefaultsPage.ID then
   begin
-    if Trim(DefaultsPage.Values[0]) = '' then
+    if not ValidInterval(DefaultsPage.Values[0]) then
     begin
-      MsgBox('Poll interval cannot be empty.', mbError, MB_OK);
+      MsgBox('Poll interval must be a positive number followed by s, m, h, or d (e.g. 30m, 6h, 1d).', mbError, MB_OK);
       Result := False;
       exit;
     end;
@@ -268,8 +290,8 @@ begin
   else
     AddLine(Lines, '# apikey = "..."   # optional; moved to Credential Manager on first run/verify');
 
-  Interval := Trim(DefaultsPage.Values[0]);
-  if Interval = '' then
+  Interval := LowerCase(Trim(DefaultsPage.Values[0]));
+  if not ValidInterval(Interval) then
     Interval := '1d';
   AddLine(Lines, 'interval = "' + TomlEscape(Interval) + '"');
   AddLine(Lines, '');
@@ -332,16 +354,8 @@ var
   P: Integer;
   Found: Boolean;
 begin
-  if IsAdminInstallMode then
-  begin
-    RootKey := HKEY_LOCAL_MACHINE;
-    Subkey := 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
-  end
-  else
-  begin
-    RootKey := HKEY_CURRENT_USER;
-    Subkey := 'Environment';
-  end;
+  RootKey := HKEY_CURRENT_USER;
+  Subkey := 'Environment';
 
   Current := '';
   if not RegQueryStringValue(RootKey, Subkey, 'Path', Current) then
