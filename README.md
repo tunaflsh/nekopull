@@ -241,7 +241,7 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull run --dry-run` | report only, add nothing |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
 | `nekopull daemon` | poll continuously and watch the config (`--interval VALUE`, `--dry-run`) |
-| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, default 5), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
+| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, default 10), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
 | `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
 | `nekopull annotate` | write nekoBT's title beside each `media_id` (`--dry-run` to preview) |

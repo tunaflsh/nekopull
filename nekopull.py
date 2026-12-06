@@ -648,7 +648,7 @@ def media_title(apikey: str, media_id: str) -> str | None:
     return data.get("title") if data else None
 
 
-def lookup_media(query: str, *, limit: int = 5) -> list[dict]:
+def lookup_media(query: str, *, limit: int = 10) -> list[dict]:
     """Resolve a title to nekoBT media ids."""
     url = f"{MEDIA_SEARCH_URL}?" + urllib.parse.urlencode({"query": query, "limit": str(limit)})
     payload = http_get(url)
@@ -3145,7 +3145,7 @@ def build_parser() -> argparse.ArgumentParser:
     lookup = subparsers.add_parser("lookup", help="resolve a title to show ids, groups, and episodes")
     lookup.add_argument("query", help="show title or media id (e.g. s462)")
     lookup.add_argument(
-        "--limit", type=int, default=5, help="maximum results (default 5)"
+        "--limit", type=int, default=10, help="maximum results (default 10)"
     )
     lookup.add_argument(
         "--groups", action="store_true", help="list release groups for matching show(s)"
