@@ -743,6 +743,91 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config.client.url, "http://box:9091/transmission/rpc")
             self.assertEqual(config.client.download_dir, "/tv")
 
+    def test_client_download_dir_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n[client]\ndownload_dir = "   "\n\n[[show]]\nmedia_id = "s1"\n',
+            )
+            self.assertIsNone(load_config(path, migrate=False).client.download_dir)
+
+            bad = write_config(
+                tmp,
+                'apikey = "k"\n\n[client]\ndownload_dir = 123\n\n[[show]]\nmedia_id = "s1"\n',
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad, migrate=False)
+
+    def test_subdir_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            minimal = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
+            self.assertFalse(load_config(minimal, migrate=False).defaults.subdir)
+
+            path = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\nsubdir = true\n\n'
+                '[[show]]\nmedia_id = "s1"\n\n'
+                '[[show]]\nmedia_id = "s2"\nsubdir = false\n\n'
+                '[[show]]\nmedia_id = "s3"\nsubdir = "Custom/Show/"\n',
+            )
+            config = load_config(path, migrate=False)
+            self.assertTrue(config.defaults.subdir)
+            self.assertTrue(config.defaults.merged(config.shows[0].overrides()).subdir)
+            self.assertFalse(config.defaults.merged(config.shows[1].overrides()).subdir)
+            self.assertEqual(
+                config.defaults.merged(config.shows[2].overrides()).subdir, "Custom/Show"
+            )
+
+            false_default = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\nsubdir = false\n\n'
+                '[[show]]\nmedia_id = "s1"\nsubdir = true\n\n'
+                '[[show]]\nmedia_id = "s2"\nsubdir = "Custom"\n',
+            )
+            cfg2 = load_config(false_default, migrate=False)
+            self.assertTrue(cfg2.defaults.merged(cfg2.shows[0].overrides()).subdir)
+            self.assertEqual(cfg2.defaults.merged(cfg2.shows[1].overrides()).subdir, "Custom")
+
+    def test_subdir_validation_and_list_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_default = write_config(
+                tmp,
+                'apikey = "k"\n\n[defaults]\nsubdir = "Folder"\n\n[[show]]\nmedia_id = "s1"\n',
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_default, migrate=False)
+
+            for bad_val in ('""', '"  "', '"/abs"', '"../x"', '"a/../b"', '"."', '"./x"', r'"a\\b"', "123"):
+                bad_show = write_config(
+                    tmp,
+                    f'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nsubdir = {bad_val}\n',
+                )
+                with self.assertRaises(ConfigError, msg=f"expected rejection for {bad_val}"):
+                    load_config(bad_show, migrate=False)
+
+            shown = write_config(
+                tmp,
+                'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nsubdir = "Custom Show"\n',
+            )
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                nekopull.command_list(load_config(shown, migrate=False))
+            self.assertIn("subdir=Custom Show", buffer.getvalue())
+
+    def test_safe_subdir_name(self):
+        self.assertEqual(nekopull._safe_subdir_name("Normal Title", "s1"), "Normal Title")
+        self.assertEqual(
+            nekopull._safe_subdir_name("Frieren: Beyond Journey's End", "s1"),
+            "Frieren Beyond Journey's End",
+        )
+        self.assertEqual(nekopull._safe_subdir_name("Fate/stay night", "s1"), "Fate stay night")
+        self.assertEqual(
+            nekopull._safe_subdir_name("Kaguya-sama: Love Is War?", "s1"),
+            "Kaguya-sama Love Is War",
+        )
+        self.assertEqual(nekopull._safe_subdir_name(".hack//SIGN", "s1"), "hack SIGN")
+        self.assertEqual(nekopull._safe_subdir_name('.. / : * ? " < > | ..', "s99"), "s99")
+
     def test_unknown_client(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
@@ -895,6 +980,7 @@ def write_config(tmp: str, body: str) -> Path:
 
 class _TransmissionHandler(http.server.BaseHTTPRequestHandler):
     calls = 0
+    requests: list[dict] = []
 
     def do_POST(self):  # noqa: N802
         type(self).calls += 1
@@ -905,8 +991,12 @@ class _TransmissionHandler(http.server.BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
+        type(self).requests.append(payload)
         if payload["method"] == "session-get":
-            body = {"result": "success", "arguments": {"version": "4.0.6"}}
+            body = {
+                "result": "success",
+                "arguments": {"version": "4.0.6", "download-dir": "/downloads"},
+            }
         else:
             body = {"result": "success", "arguments": {"torrent-added": {"id": 1}}}
         data = json.dumps(body).encode()
@@ -923,6 +1013,7 @@ class _TransmissionHandler(http.server.BaseHTTPRequestHandler):
 class TransmissionTest(unittest.TestCase):
     def setUp(self):
         _TransmissionHandler.calls = 0
+        _TransmissionHandler.requests = []
         self.server = http.server.HTTPServer(("127.0.0.1", 0), _TransmissionHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -937,6 +1028,23 @@ class TransmissionTest(unittest.TestCase):
         client = Transmission(self.config)
         self.assertEqual(client.version(), "4.0.6")
         self.assertEqual(client.add(MAGNET, tags=["show"]), "added")
+        self.assertNotIn("download-dir", _TransmissionHandler.requests[-1]["arguments"])
+
+    def test_default_download_dir_is_cached(self):
+        client = Transmission(self.config)
+        self.assertEqual(client.default_download_dir(), "/downloads")
+        self.assertEqual(client.default_download_dir(), "/downloads")
+        session_gets = [r for r in _TransmissionHandler.requests if r["method"] == "session-get"]
+        self.assertEqual(len(session_gets), 1)
+
+    def test_add_download_dir_precedence(self):
+        client = Transmission(ClientConfig(url=self.config.url, download_dir="/tv"))
+        self.assertEqual(client.add(MAGNET, tags=["show"]), "added")
+        self.assertEqual(_TransmissionHandler.requests[-1]["arguments"]["download-dir"], "/tv")
+        self.assertEqual(client.add(MAGNET, tags=["show"], download_dir="/tv/Custom"), "added")
+        self.assertEqual(
+            _TransmissionHandler.requests[-1]["arguments"]["download-dir"], "/tv/Custom"
+        )
 
     def test_unreachable(self):
         client = Transmission(ClientConfig(url="http://127.0.0.1:1/transmission/rpc"))
@@ -1226,6 +1334,114 @@ class CommandsTest(unittest.TestCase):
             )
             self.assertIn("S01E01 (from title) [1080p, L0, deadbeef]", joined)
             self.assertIn(f"{long_title} (added) https://nekobt.to/torrents/42", joined)
+
+    def test_run_resolves_download_dir_and_subdirs(self):
+        cases = [
+            ('download_dir = "/tv"\n', '[[show]]\nmedia_id = "s1"\n', "/tv"),
+            (
+                'download_dir = "/tv"\n',
+                '[[show]]\nmedia_id = "s1"\nsubdir = true\n',
+                "/tv/Frieren Beyond Journey's End",
+            ),
+            (
+                'download_dir = "/tv"\n',
+                '[defaults]\nsubdir = false\n\n[[show]]\nmedia_id = "s1"\nsubdir = "Fire Force"\n',
+                "/tv/Fire Force",
+            ),
+            (
+                'download_dir = "/tv"\n',
+                '[defaults]\nsubdir = true\n\n[[show]]\nmedia_id = "s1"\nsubdir = false\n',
+                "/tv",
+            ),
+        ]
+        for client_extra, body_extra, expected_dir in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                body = (
+                    'apikey = "k"\n'
+                    f'state_path = "{Path(tmp) / "state.db"}"\n'
+                    f'[client]\n{client_extra}\n'
+                    f'{body_extra}'
+                )
+                config = load_config(write_config(tmp, body), migrate=False)
+                seen_dirs = []
+
+                def fake_add(magnet, tags=None, download_dir=None):
+                    seen_dirs.append(download_dir)
+                    return "added"
+
+                client = SimpleNamespace(
+                    name="fake",
+                    default_download_dir=lambda: "/client-default",
+                    add=fake_add,
+                )
+                with mock.patch(
+                    "nekopull.fetch_feed",
+                    return_value=([make_release()], "Frieren: Beyond Journey's End"),
+                ), mock.patch("nekopull.make_client", return_value=client):
+                    self.assertEqual(
+                        nekopull.command_run(config, SimpleNamespace(dry_run=False, show=None)), 0
+                    )
+                self.assertEqual(seen_dirs, [expected_dir])
+
+    def test_run_queries_client_default_download_dir_when_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp, '[[show]]\nmedia_id = "s1"\nsubdir = true\n')
+            seen_dirs = []
+
+            def fake_add(magnet, tags=None, download_dir=None):
+                seen_dirs.append(download_dir)
+                return "added"
+
+            client = SimpleNamespace(
+                name="fake",
+                default_download_dir=lambda: "/client-default",
+                add=fake_add,
+            )
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([make_release()], "Canonical Title")
+            ), mock.patch("nekopull.make_client", return_value=client):
+                self.assertEqual(
+                    nekopull.command_run(config, SimpleNamespace(dry_run=False, show=None)), 0
+                )
+            self.assertEqual(seen_dirs, ["/client-default/Canonical Title"])
+
+    def test_run_fails_without_marking_polled_if_client_has_no_default_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp, '[[show]]\nmedia_id = "s1"\nsubdir = true\n')
+            client = SimpleNamespace(
+                name="fake",
+                default_download_dir=lambda: None,
+                add=lambda *args, **kwargs: "added",
+            )
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([make_release()], "Canonical Title")
+            ), mock.patch("nekopull.make_client", return_value=client), self.assertLogs(
+                "nekopull", level="ERROR"
+            ):
+                self.assertEqual(
+                    nekopull.command_run(config, SimpleNamespace(dry_run=False, show=None)), 1
+                )
+            with State(config.state_path) as state:
+                self.assertIsNone(state.last_poll("s1"))
+
+    def test_dry_run_logs_subdir_destination_without_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = (
+                'apikey = "k"\n'
+                f'state_path = "{Path(tmp) / "state.db"}"\n'
+                '[client]\ndownload_dir = "/tv"\n\n'
+                '[[show]]\nmedia_id = "s1"\nsubdir = true\n'
+            )
+            config = load_config(write_config(tmp, body), migrate=False)
+            with mock.patch(
+                "nekopull.fetch_feed", return_value=([make_release()], "Canonical Title")
+            ), mock.patch(
+                "nekopull.make_client", side_effect=AssertionError("client used")
+            ), self.assertLogs("nekopull", level="INFO") as logs:
+                self.assertEqual(
+                    nekopull.command_run(config, SimpleNamespace(dry_run=True, show=None)), 0
+                )
+            self.assertIn("-> /tv/Canonical Title", "\n".join(logs.output))
 
     def test_verify_rejects_a_bad_key(self):
         with tempfile.TemporaryDirectory() as tmp:

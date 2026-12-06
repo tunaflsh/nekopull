@@ -102,6 +102,7 @@ Any key here can also be set on a single `[[show]]` to override it.
 | `groups` | `[]` | release groups to prefer (a preference, not a filter) |
 | `batch` | `false` | accept season batches, tracked per season |
 | `private_magnet` | `true` | hand over your private magnet (carries your passkey) |
+| `subdir` | `false` | download into a per-show subdirectory (`true`, `false`, or per-show folder name) |
 | `audio` | `[]` | audio languages that must all be present, e.g. `["ja"]` |
 | `subs` | `[]` | subtitle languages, official or fansub, matching at least one |
 | `hardsub` | any | `true`/`false` to require the flag; unset accepts both |
@@ -150,6 +151,14 @@ them unset to accept either value, or set `false` to reject those releases.
 `levels`, `codec` and `type` are passed to nekoBT's search API, so each page
 holds only matching releases.
 
+`subdir` controls whether episodes go directly into the base directory
+(`false`) or into a subdirectory (`true` uses a filesystem-safe version of the
+show's nekoBT title, falling back to `media_id` if needed). A `[[show]]` entry
+can also set `subdir = "Custom Name"` to use a specific relative folder name
+regardless of `[defaults].subdir`. The base directory comes from
+`[client].download_dir`, or from the torrent client's own default download
+directory when `download_dir` is unset.
+
 Releases are read newest-first, 100 at a time. The first poll for a show reads
 back to its first release; later polls read only back to the previous poll, so a
 normal poll costs one page. Paging follows upload time, which means a reupload
@@ -162,10 +171,11 @@ of an old episode is seen, and an add that fails is retried on the next poll.
 | `type` | client backend; currently `transmission` |
 | `url` | client RPC endpoint; in Transmission, enable *Preferences → Remote* first |
 | `username`, `password` | optional HTTP auth |
-| `download_dir` | optional download location passed to the client |
+| `download_dir` | optional base download location passed to the client |
 
-To support another client, implement `version()` and `add(magnet, tags)` in a
-`TorrentClient` subclass and register it in `CLIENTS`; nothing else changes.
+To support another client, implement `version()`, `add(magnet, tags, download_dir=None)`,
+and optionally `default_download_dir()` in a `TorrentClient` subclass and
+register it in `CLIENTS`; nothing else changes.
 
 ### Where credentials live
 

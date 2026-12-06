@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 __version__ = "0.4.1"
 
@@ -643,6 +643,7 @@ class Defaults:
     resolutions: list[str] = field(default_factory=lambda: ["1080p"])
     allow_batch: bool = False
     private_magnet: bool = True
+    subdir: bool | str = False
     groups: list[str] = field(default_factory=list)
     audio: list[str] = field(default_factory=list)
     subs: list[str] = field(default_factory=list)
@@ -658,6 +659,7 @@ class Defaults:
             "resolutions": list(self.resolutions),
             "allow_batch": self.allow_batch,
             "private_magnet": self.private_magnet,
+            "subdir": self.subdir,
             "groups": list(self.groups),
             "audio": list(self.audio),
             "subs": list(self.subs),
@@ -681,6 +683,7 @@ class Show:
     groups: list[str] | None = None
     allow_batch: bool | None = None
     private_magnet: bool | None = None
+    subdir: bool | str | None = None
     audio: list[str] | None = None
     subs: list[str] | None = None
     hardsub: bool | None = None
@@ -696,6 +699,7 @@ class Show:
             "resolutions": None if self.resolutions is None else list(self.resolutions),
             "allow_batch": self.allow_batch,
             "private_magnet": self.private_magnet,
+            "subdir": self.subdir,
             "groups": None if self.groups is None else list(self.groups),
             "audio": None if self.audio is None else list(self.audio),
             "subs": None if self.subs is None else list(self.subs),
@@ -745,6 +749,7 @@ _SHOW_KEYS = {
     "groups",
     "batch",
     "private_magnet",
+    "subdir",
     "audio",
     "subs",
     "hardsub",
@@ -758,6 +763,7 @@ _DEFAULT_KEYS = {
     "resolutions",
     "batch",
     "private_magnet",
+    "subdir",
     "groups",
     "audio",
     "subs",
@@ -853,6 +859,35 @@ def _toggle(path: Path, where: str, key: str, value) -> bool | None:
     return value
 
 
+_UNSAFE_DIR_CHARS = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
+
+
+def _safe_subdir_name(title: str, fallback: str) -> str:
+    """Turn a show title into a safe single-segment folder name."""
+    cleaned = _UNSAFE_DIR_CHARS.sub(" ", title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".").strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
+
+
+def _subdir_value(path: Path, where: str, value) -> bool | str | None:
+    """Parse ``subdir`` on a show: boolean or safe relative folder name."""
+    if value is None or isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        raise ConfigError(f"{path}: {where} `subdir` must be true, false, or a relative folder name")
+    text = value.strip()
+    if not text or "\x00" in text or "\\" in text:
+        raise ConfigError(f"{path}: {where} `subdir` must be a non-empty relative folder name")
+    if text.startswith("/"):
+        raise ConfigError(f"{path}: {where} `subdir` must be relative, not an absolute path")
+    parts = [part for part in text.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ConfigError(f"{path}: {where} `subdir` must not contain '.' or '..' segments")
+    return "/".join(parts)
+
+
 def _codec_list(path: Path, where: str, value) -> list[str] | None:
     if value is None:
         return None
@@ -929,6 +964,10 @@ def load_config(
             if not isinstance(value, bool):
                 raise ConfigError(f"{path}: [defaults] `private_magnet` must be true or false")
             defaults.private_magnet = value
+        elif key == "subdir":
+            if not isinstance(value, bool):
+                raise ConfigError(f"{path}: [defaults] `subdir` must be true or false")
+            defaults.subdir = value
         elif key == "audio":
             defaults.audio = _language_list(path, "[defaults]", value, "audio") or []
         elif key == "subs":
@@ -969,6 +1008,7 @@ def load_config(
                 groups=entry.get("groups"),
                 allow_batch=entry.get("batch"),
                 private_magnet=entry.get("private_magnet"),
+                subdir=_subdir_value(path, f"show #{index}", entry.get("subdir")),
                 audio=_language_list(path, f"show #{index}", entry.get("audio"), "audio"),
                 subs=_language_list(path, f"show #{index}", entry.get("subs"), "subs"),
                 hardsub=entry.get("hardsub"),
@@ -989,6 +1029,12 @@ def load_config(
         raise ConfigError(
             f"{path}: unsupported client `{client_type}` (known: {', '.join(sorted(CLIENTS))})"
         )
+    download_dir_raw = client_raw.get("download_dir")
+    if download_dir_raw is not None and not isinstance(download_dir_raw, str):
+        raise ConfigError(f"{path}: [client] `download_dir` must be a string")
+    download_dir = (
+        (download_dir_raw.strip() or None) if isinstance(download_dir_raw, str) else None
+    )
     client = ClientConfig(
         type=client_type,
         url=client_raw.get("url", DEFAULT_CLIENT_URL),
@@ -1012,7 +1058,7 @@ def load_config(
             cache=secrets,
             resolve=resolve,
         ),
-        download_dir=client_raw.get("download_dir"),
+        download_dir=download_dir,
     )
     if stubbed and not _stub_config(path, stubbed):
         raise ConfigError(
@@ -1335,7 +1381,12 @@ class TorrentClient:
     def version(self) -> str:
         raise NotImplementedError
 
-    def add(self, magnet: str, tags: list[str] | None = None) -> str:
+    def default_download_dir(self) -> str | None:
+        return None
+
+    def add(
+        self, magnet: str, tags: list[str] | None = None, download_dir: str | None = None
+    ) -> str:
         """Add a magnet link; return ``added``, ``duplicate`` or ``error``."""
         raise NotImplementedError
 
@@ -1348,6 +1399,8 @@ class Transmission(TorrentClient):
     def __init__(self, config: ClientConfig, *, timeout: float = 30.0):
         super().__init__(config, timeout=timeout)
         self.session_id: str | None = None
+        self._default_download_dir: str | None = None
+        self._default_download_dir_loaded = False
         self._authorization = ""
         if config.username:
             token = base64.b64encode(f"{config.username}:{config.password}".encode()).decode()
@@ -1391,10 +1444,20 @@ class Transmission(TorrentClient):
     def version(self) -> str:
         return self._call("session-get").get("version", "unknown")
 
-    def add(self, magnet: str, tags: list[str] | None = None) -> str:
+    def default_download_dir(self) -> str | None:
+        if not self._default_download_dir_loaded:
+            raw = self._call("session-get").get("download-dir")
+            self._default_download_dir = str(raw).strip() or None if raw is not None else None
+            self._default_download_dir_loaded = True
+        return self._default_download_dir
+
+    def add(
+        self, magnet: str, tags: list[str] | None = None, download_dir: str | None = None
+    ) -> str:
         arguments: dict = {"filename": magnet}
-        if self.download_dir:
-            arguments["download-dir"] = self.download_dir
+        target_dir = download_dir if download_dir is not None else self.download_dir
+        if target_dir:
+            arguments["download-dir"] = target_dir
         if tags:
             arguments["labels"] = tags
         answer = self._call("torrent-add", arguments)
@@ -1676,6 +1739,29 @@ def _parse_interval(value: str) -> int:
     return int(match.group(1)) * _INTERVAL_SECONDS[match.group(2)]
 
 
+def _resolve_download_dir(
+    base_dir: str | None,
+    subdir: bool | str,
+    title: str,
+    fallback: str,
+    *,
+    client: TorrentClient | None = None,
+) -> str | None:
+    if subdir is False:
+        return base_dir
+    folder = subdir if isinstance(subdir, str) else _safe_subdir_name(title, fallback)
+    base = base_dir
+    if not base and client is not None:
+        base = client.default_download_dir()
+    if not base:
+        if client is None:
+            return folder
+        raise ClientError(
+            f"{client.name} did not report a default download directory; set [client].download_dir"
+        )
+    return str(PurePosixPath(base) / folder)
+
+
 def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None = None) -> int:
     selected = _select_shows(config, only)
     failures = 0
@@ -1725,6 +1811,24 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                 len(picks),
                 show_url,
             )
+            target_dir: str | None = None
+            if picks:
+                try:
+                    target_dir = _resolve_download_dir(
+                        config.client.download_dir,
+                        settings.subdir,
+                        feed_title,
+                        show.media_id,
+                        client=client,
+                    )
+                except ClientError as exc:
+                    LOG.error("%s: %s", label, exc)
+                    failures += 1
+                    handed_over = False
+                    picks = []
+                else:
+                    if target_dir is not None:
+                        LOG.debug("%s: download_dir=%s", show.media_id, target_dir)
             for release in picks:
                 source = (
                     " (from title)"
@@ -1744,12 +1848,16 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                 )
                 suffix = f" {release.url}" if release.url else ""
                 if dry_run:
-                    LOG.info("[dry-run] would add %s%s", description, suffix)
+                    dest = f" -> {target_dir}" if target_dir else ""
+                    LOG.info("[dry-run] would add %s%s%s", description, dest, suffix)
                     added += 1
                     continue
                 assert client is not None
                 try:
-                    result = client.add(release.magnet, tags=[label])
+                    if target_dir is not None:
+                        result = client.add(release.magnet, tags=[label], download_dir=target_dir)
+                    else:
+                        result = client.add(release.magnet, tags=[label])
                 except ClientError as exc:
                     LOG.error("%s: %s", label, exc)
                     failures += 1

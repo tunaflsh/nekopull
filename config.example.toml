@@ -21,12 +21,13 @@ subs = ["en"]             # official or fansub subs, any of these
 resolutions = ["1080p"]
 batch = false
 private_magnet = true    # private magnet carries your passkey; false = public
+subdir = false           # true puts each show in a subfolder under download_dir
 groups = ["erai-raws"]   # preference only, never a filter
 
 [client]
 type = "transmission"
 url = "http://127.0.0.1:9091/transmission/rpc"
-# download_dir = "/path/to/your/torrents"   # optional
+# download_dir = "/path/to/your/torrents"   # optional base dir (falls back to client default)
 # HTTP auth, if your client needs it. Written here in plain text it is moved to
 # libsecret on the next `run`/`verify` and replaced with "libsecret".
 username = ""
@@ -42,3 +43,4 @@ media_id = "s1539"   # Dusk Beyond the End of the World
 media_id = "s4147"   # Fire Force
 levels = [0, 1]
 begin = "S03E07"         # per show only: S03, 3x07, or an absolute number like 55
+# subdir = "Fire Force"  # true (show title), false (base dir), or custom folder name
