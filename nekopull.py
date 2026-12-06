@@ -2603,7 +2603,7 @@ _nekopull_shows() {
     fi
     for id in $ids; do
         title=${titles[$id]:-}
-        if [[ -z $title ]]; then
+        if [[ -z $title || $title == $id ]]; then
             shows+=("$id")
         else
             title=${title//\\/\\\\}

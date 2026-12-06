@@ -28,7 +28,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addtopath"; Description: "Add nekopull to PATH"; GroupDescription: "Additional options:"
-Name: "autostart"; Description: "Start nekopull daemon at logon"; GroupDescription: "Additional options:"; Flags: unchecked
+Name: "autostart"; Description: "Start nekopull daemon at logon"; GroupDescription: "Additional options:"
+Name: "createconfig"; Description: "Create initial config.toml (skipped if it already exists)"; GroupDescription: "Additional options:"
 
 [Files]
 Source: "..\dist\nekopull\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -38,7 +39,281 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "nekopull"; ValueData: """{app}\nekopullw.exe"" daemon"; Flags: uninsdeletevalue; Tasks: autostart
 
+[Run]
+Filename: "{userappdata}\nekopull\config.toml"; Description: "Open config.toml to add shows"; Flags: postinstall shellexec skipifsilent nowait; Check: ConfigFileExists
+
 [Code]
+var
+  ClientPage: TInputQueryWizardPage;
+  DefaultsPage: TInputQueryWizardPage;
+  OptionsPage: TInputOptionWizardPage;
+
+function ConfigFilePath: string;
+begin
+  Result := ExpandConstant('{userappdata}\nekopull\config.toml');
+end;
+
+function ConfigFileExists: Boolean;
+begin
+  Result := FileExists(ConfigFilePath);
+end;
+
+function TomlEscape(const Value: string): string;
+begin
+  Result := Value;
+  StringChangeEx(Result, #13, '', True);
+  StringChangeEx(Result, #10, '', True);
+  StringChangeEx(Result, '\', '\\', True);
+  StringChangeEx(Result, '"', '\"', True);
+end;
+
+function TomlStringList(const CSV: string): string;
+var
+  Rest, Part: string;
+  P: Integer;
+begin
+  Result := '';
+  Rest := Trim(CSV);
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P > 0 then
+    begin
+      Part := Trim(Copy(Rest, 1, P - 1));
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      Part := Trim(Rest);
+      Rest := '';
+    end;
+    if Part = '' then
+      continue;
+    if Result <> '' then
+      Result := Result + ', ';
+    Result := Result + '"' + TomlEscape(Part) + '"';
+  end;
+  Result := '[' + Result + ']';
+end;
+
+function TomlIntList(const CSV: string): string;
+var
+  Rest, Part: string;
+  P, Num: Integer;
+begin
+  Result := '';
+  Rest := Trim(CSV);
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P > 0 then
+    begin
+      Part := Trim(Copy(Rest, 1, P - 1));
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      Part := Trim(Rest);
+      Rest := '';
+    end;
+    if Part = '' then
+      continue;
+    Num := StrToIntDef(Part, -1);
+    if Result <> '' then
+      Result := Result + ', ';
+    Result := Result + IntToStr(Num);
+  end;
+  Result := '[' + Result + ']';
+end;
+
+function ValidLevelsCSV(const CSV: string): Boolean;
+var
+  Rest, Part: string;
+  P, Num: Integer;
+begin
+  Result := True;
+  Rest := Trim(CSV);
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    if P > 0 then
+    begin
+      Part := Trim(Copy(Rest, 1, P - 1));
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      Part := Trim(Rest);
+      Rest := '';
+    end;
+    if Part = '' then
+      continue;
+    Num := StrToIntDef(Part, -1);
+    if (Num < 0) or (Num > 3) then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
+end;
+
+procedure AddLine(var Lines: TArrayOfString; const Line: string);
+var
+  N: Integer;
+begin
+  N := GetArrayLength(Lines);
+  SetArrayLength(Lines, N + 1);
+  Lines[N] := Line;
+end;
+
+function BoolToml(const Value: Boolean): string;
+begin
+  if Value then
+    Result := 'true'
+  else
+    Result := 'false';
+end;
+
+procedure InitializeWizard;
+begin
+  ClientPage := CreateInputQueryPage(
+    wpSelectTasks,
+    'Client and API Settings',
+    'Configure Transmission RPC and optional nekoBT credentials.',
+    'In Transmission, enable Edit -> Preferences -> Remote -> Allow remote access.'
+  );
+  ClientPage.Add('Transmission RPC URL:', False);
+  ClientPage.Add('Transmission username (optional):', False);
+  ClientPage.Add('Transmission password (optional):', True);
+  ClientPage.Add('Download directory (optional):', False);
+  ClientPage.Add('nekoBT API key (optional):', True);
+  ClientPage.Values[0] := 'http://127.0.0.1:9091/transmission/rpc';
+
+  DefaultsPage := CreateInputQueryPage(
+    ClientPage.ID,
+    'Default Filters',
+    'Set polling schedule and default episode filters.',
+    'These can be overridden per show in config.toml later.'
+  );
+  DefaultsPage.Add('Poll interval (e.g. 30m, 6h, 1d):', False);
+  DefaultsPage.Add('Resolutions (comma-separated, blank for any):', False);
+  DefaultsPage.Add('Sub levels 0-3 (comma-separated, blank for any):', False);
+  DefaultsPage.Add('Audio languages (comma-separated, blank for any):', False);
+  DefaultsPage.Add('Subtitle languages (comma-separated, blank for any):', False);
+  DefaultsPage.Values[0] := '1d';
+  DefaultsPage.Values[1] := '1080p';
+  DefaultsPage.Values[2] := '2, 3';
+  DefaultsPage.Values[3] := 'ja';
+  DefaultsPage.Values[4] := 'en';
+
+  OptionsPage := CreateInputOptionPage(
+    DefaultsPage.ID,
+    'Additional Defaults',
+    'Choose default download behavior.',
+    'Selected options become the [defaults] section of config.toml.',
+    False,
+    False
+  );
+  OptionsPage.Add('Put each show in its own subfolder (subdir = true)');
+  OptionsPage.Add('Accept season batches (batch = true)');
+  OptionsPage.Add('Use private magnets when API key is set (private_magnet = true)');
+  OptionsPage.Values[0] := False;
+  OptionsPage.Values[1] := False;
+  OptionsPage.Values[2] := True;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (PageID = ClientPage.ID) or (PageID = DefaultsPage.ID) or (PageID = OptionsPage.ID) then
+    Result := (not WizardIsTaskSelected('createconfig')) or ConfigFileExists;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = DefaultsPage.ID then
+  begin
+    if Trim(DefaultsPage.Values[0]) = '' then
+    begin
+      MsgBox('Poll interval cannot be empty.', mbError, MB_OK);
+      Result := False;
+      exit;
+    end;
+    if not ValidLevelsCSV(DefaultsPage.Values[2]) then
+    begin
+      MsgBox('Sub levels must be comma-separated integers between 0 and 3.', mbError, MB_OK);
+      Result := False;
+      exit;
+    end;
+  end;
+end;
+
+procedure WriteInitialConfig;
+var
+  Lines: TArrayOfString;
+  ConfigPath, ConfigDir, ApiKey, Interval, Url, DlDir, User, Pass: string;
+  Levels, Audio, Subs: string;
+begin
+  ConfigPath := ConfigFilePath;
+  if FileExists(ConfigPath) then
+    exit;
+  ConfigDir := ExtractFileDir(ConfigPath);
+  ForceDirectories(ConfigDir);
+
+  SetArrayLength(Lines, 0);
+  ApiKey := Trim(ClientPage.Values[4]);
+  if ApiKey <> '' then
+    AddLine(Lines, 'apikey = "' + TomlEscape(ApiKey) + '"')
+  else
+    AddLine(Lines, '# apikey = "..."   # optional; moved to Credential Manager on first run/verify');
+
+  Interval := Trim(DefaultsPage.Values[0]);
+  if Interval = '' then
+    Interval := '1d';
+  AddLine(Lines, 'interval = "' + TomlEscape(Interval) + '"');
+  AddLine(Lines, '');
+
+  AddLine(Lines, '[defaults]');
+  Levels := Trim(DefaultsPage.Values[2]);
+  if Levels <> '' then
+    AddLine(Lines, 'levels = ' + TomlIntList(Levels));
+  AddLine(Lines, 'resolutions = ' + TomlStringList(LowerCase(DefaultsPage.Values[1])));
+  Audio := Trim(DefaultsPage.Values[3]);
+  if Audio <> '' then
+    AddLine(Lines, 'audio = ' + TomlStringList(LowerCase(Audio)));
+  Subs := Trim(DefaultsPage.Values[4]);
+  if Subs <> '' then
+    AddLine(Lines, 'subs = ' + TomlStringList(LowerCase(Subs)));
+  AddLine(Lines, 'batch = ' + BoolToml(OptionsPage.Values[1]));
+  AddLine(Lines, 'private_magnet = ' + BoolToml(OptionsPage.Values[2]));
+  AddLine(Lines, 'subdir = ' + BoolToml(OptionsPage.Values[0]));
+  AddLine(Lines, '');
+
+  AddLine(Lines, '[client]');
+  AddLine(Lines, 'type = "transmission"');
+  Url := Trim(ClientPage.Values[0]);
+  if Url = '' then
+    Url := 'http://127.0.0.1:9091/transmission/rpc';
+  AddLine(Lines, 'url = "' + TomlEscape(Url) + '"');
+  DlDir := Trim(ClientPage.Values[3]);
+  if DlDir <> '' then
+    AddLine(Lines, 'download_dir = "' + TomlEscape(DlDir) + '"');
+  User := Trim(ClientPage.Values[1]);
+  if User <> '' then
+    AddLine(Lines, 'username = "' + TomlEscape(User) + '"');
+  Pass := ClientPage.Values[2];
+  if Pass <> '' then
+    AddLine(Lines, 'password = "' + TomlEscape(Pass) + '"');
+  AddLine(Lines, '');
+
+  AddLine(Lines, '# Find show ids with: nekopull lookup "title"');
+  AddLine(Lines, '# [[show]]');
+  AddLine(Lines, '# media_id = "s1539"');
+
+  SaveStringsToUTF8FileWithoutBOM(ConfigPath, Lines, False);
+end;
+
 function NormalizePathEntry(const Value: string): string;
 begin
   Result := Trim(Value);
@@ -126,8 +401,13 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    UpdatePath(ExpandConstant('{app}'), True);
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addtopath') then
+      UpdatePath(ExpandConstant('{app}'), True);
+    if WizardIsTaskSelected('createconfig') then
+      WriteInitialConfig;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -40,9 +40,14 @@ jobs:
           $installDir = Join-Path $env:RUNNER_TEMP "nekopull-install"
           $logFile = Join-Path $env:RUNNER_TEMP "nekopullw.log"
           $missingCfg = Join-Path $env:RUNNER_TEMP "missing.toml"
+          $generatedCfg = Join-Path $env:APPDATA "nekopull\config.toml"
+          if (Test-Path $generatedCfg) { Remove-Item $generatedCfg -Force }
 
           $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/CURRENTUSER", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
+
+          if (-not (Test-Path $generatedCfg)) { throw "Expected installer to generate $generatedCfg" }
+          python -c "import os, tomllib; raw = tomllib.loads(open(os.path.join(os.environ['APPDATA'], 'nekopull', 'config.toml'), encoding='utf-8').read()); assert raw['client']['url'] == 'http://127.0.0.1:9091/transmission/rpc'; assert raw['defaults']['resolutions'] == ['1080p']"
 
           $cli = Join-Path $installDir "nekopull.exe"
           $gui = Join-Path $installDir "nekopullw.exe"
@@ -59,6 +64,7 @@ jobs:
 
           $unins = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           if ($unins.ExitCode -ne 0) { throw "Uninstaller failed with $($unins.ExitCode)" }
+          Remove-Item $generatedCfg -Force -ErrorAction SilentlyContinue
 
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4

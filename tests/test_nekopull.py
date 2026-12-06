@@ -2451,6 +2451,7 @@ class AuditFixesTest(unittest.TestCase):
         self.assertIn('if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi', bash_script)
         self.assertIn("local prefix=${cur%%=*}", zsh_script)
         self.assertIn("compset -P '*='", zsh_script)
+        self.assertIn("[[ -z $title || $title == $id ]]", zsh_script)
 
 
 class ClientRegistryTest(unittest.TestCase):
