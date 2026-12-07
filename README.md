@@ -38,7 +38,7 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
 3. Add the show:
 
    ```sh
-   nekopull add s1539 --fetch-title
+   nekopull add s1539
    ```
 
    This creates `~/.config/nekopull/config.toml` (Linux) or
@@ -288,8 +288,8 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, `>= 1`, default `10`), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
 | `nekopull list` | show configured shows, one per line: `media_id`, title, overrides (comma-separated lists, lowercase booleans, `S03` for season-only `begin`) |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
-| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (`--title`, `--fetch-title`, `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
-| `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--all --fetch-title` populates every `title` in one write; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
+| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
+| `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--fetch-title` or `--all --fetch-title` looks up `title` from nekoBT; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
 | `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, repeatable, also accepts `3x09`; `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT, and the client (works with 0 shows) |
@@ -311,7 +311,7 @@ Global options go before the subcommand: `--config PATH`, `-v` / `--verbose`
 
 - `0`: success
 - `1`: `lookup` matched nothing, `run` or `verify` failed an API/network/client/key check, or bulk `edit --fetch-title` failed on one or more shows
-- `2`: CLI usage error, configuration or file I/O error, or single-target `lookup`/`add`/`edit` API/network error
+- `2`: CLI usage error, configuration or file I/O error, or single-target `lookup` / `edit --fetch-title` API/network error
 - `130`: interrupted (`Ctrl-C`)
 
 ### Shell completion

@@ -2750,7 +2750,8 @@ def _prepare_show_options(
     *,
     allow_unset: bool,
 ) -> tuple[dict[str, object], set[str], bool]:
-    if options.title is not None and options.fetch_title:
+    fetch_title = bool(getattr(options, "fetch_title", False))
+    if options.title is not None and fetch_title:
         raise ConfigError("cannot use both --title and --fetch-title")
 
     unset = _unset_keys(getattr(options, "unset", None)) if allow_unset else set()
@@ -2799,7 +2800,7 @@ def _prepare_show_options(
         if val is not None:
             pending_sets[key] = val
 
-    planned = set(pending_sets) | ({"title"} if options.fetch_title else set())
+    planned = set(pending_sets) | ({"title"} if fetch_title else set())
     conflict = unset & planned
     if conflict:
         raise ConfigError(f"cannot both set and --unset {', '.join(sorted(conflict))}")
@@ -2846,9 +2847,10 @@ def _apply_show_options(
     unset = set(base_unset)
     changed = False
 
+    fetch_title = bool(getattr(options, "fetch_title", False))
     if clear_title:
         changed = entry.pop("title", None) is not None or changed
-    elif options.fetch_title:
+    elif fetch_title:
         if fetched_title is not None:
             cleaned_fetched = fetched_title.strip() if isinstance(fetched_title, str) else ""
             if not cleaned_fetched:
@@ -2889,6 +2891,18 @@ def command_add(config: Config | None, options: argparse.Namespace) -> int:
     prepared = _prepare_show_options(path, options, allow_unset=False)
     entry: dict = {"media_id": media_id}
     _apply_show_options(entry, options, raw, allow_unset=False, prepared=prepared, path=path)
+    if options.title is None:
+        raw_key = raw.get("apikey", "")
+        apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
+        try:
+            fetched = media_title(apikey, media_id)
+        except NekobtError as exc:
+            LOG.warning("%s: could not fetch title (%s); adding without title", media_id, exc)
+        else:
+            if fetched:
+                entry["title"] = fetched
+            else:
+                LOG.warning("%s: no title found; adding without title", media_id)
     shows.append(entry)
     raw["show"] = shows
     _parse_config_dict(raw, path, allow_empty_shows=True)
@@ -3117,7 +3131,6 @@ def command_verify(config: Config, config_path: Path | None = None) -> int:
 
 _SHOW_OPTION_FLAGS = [
     "--title",
-    "--fetch-title",
     "--begin",
     "--levels",
     "--codec",
@@ -3148,7 +3161,7 @@ _COMPLETIONS = {
         "list": ["--episodes"],
         "add": [*_SHOW_OPTION_FLAGS],
         "remove": ["--forget", "--dry-run"],
-        "edit": [*_SHOW_OPTION_FLAGS, "--all", "--unset"],
+        "edit": [*_SHOW_OPTION_FLAGS, "--all", "--fetch-title", "--unset"],
         "forget": ["--episode", "--dry-run"],
         "daemon": ["--interval", "--dry-run"],
         "verify": [],
@@ -3957,11 +3970,10 @@ _positive_int = _int_at_least(1)
 
 
 def _add_show_option_args(subparser: argparse.ArgumentParser) -> None:
-    subparser.add_argument("--title", default=None, help="decorative display title for this show")
     subparser.add_argument(
-        "--fetch-title",
-        action="store_true",
-        help="look up the show's title from nekoBT and store it in `title`",
+        "--title",
+        default=None,
+        help="decorative display title (on add, overrides automatic nekoBT title lookup)",
     )
     subparser.add_argument(
         "--begin", default=None, help="first episode to pull (e.g. S03, S03E07, 3x07, or 55)"
@@ -4111,6 +4123,11 @@ def build_parser() -> argparse.ArgumentParser:
     edit.add_argument("shows", nargs="*", metavar="MEDIA_ID", help="show id(s) to update")
     edit.add_argument(
         "--all", dest="all_shows", action="store_true", help="update every configured show"
+    )
+    edit.add_argument(
+        "--fetch-title",
+        action="store_true",
+        help="look up the show's title from nekoBT and store it in `title`",
     )
     _add_show_option_args(edit)
     edit.add_argument(

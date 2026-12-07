@@ -606,7 +606,7 @@ begin
   AddLine(Lines, '');
 
   AddLine(Lines, '# Find show ids with: nekopull lookup "title"');
-  AddLine(Lines, '# Add a show:         nekopull add s1539 --fetch-title');
+  AddLine(Lines, '# Add a show:         nekopull add s1539');
   AddLine(Lines, '# Verify setup:       nekopull verify');
   AddLine(Lines, '# Preview downloads:  nekopull run --dry-run');
   AddLine(Lines, '# Daemon log:         %LOCALAPPDATA%\nekopull\nekopull.log');

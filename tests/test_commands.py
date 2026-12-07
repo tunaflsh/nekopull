@@ -978,6 +978,7 @@ class ShowManagementTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "sub" / "config.toml"
             with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    mock.patch("nekopull.media_title") as fetch_unused, \
                     contextlib.redirect_stdout(io.StringIO()):
                 code = nekopull.main([
                     "--config", str(cfg_path),
@@ -993,6 +994,7 @@ class ShowManagementTest(unittest.TestCase):
                     "--subdir", "false",
                 ])
             self.assertEqual(code, 0)
+            fetch_unused.assert_not_called()
             self.assertTrue(cfg_path.exists())
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
@@ -1011,7 +1013,7 @@ class ShowManagementTest(unittest.TestCase):
 
             with mock.patch("nekopull.media_title", return_value="Fire Force") as fetch, \
                     contextlib.redirect_stdout(io.StringIO()):
-                code2 = nekopull.main(["--config", str(cfg_path), "add", "s4147", "--fetch-title", "--begin", "55"])
+                code2 = nekopull.main(["--config", str(cfg_path), "add", "s4147", "--begin", "55"])
             self.assertEqual(code2, 0)
             fetch.assert_called_once_with("", "s4147")
             loaded2 = load_config(cfg_path, migrate=False)
@@ -1019,11 +1021,43 @@ class ShowManagementTest(unittest.TestCase):
             self.assertEqual(loaded2.shows[1].title, "Fire Force")
             self.assertEqual(loaded2.shows[1].begin, 55)
 
+            with mock.patch("nekopull.media_title") as skip_fetch, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code3 = nekopull.main(["--config", str(cfg_path), "add", "s99", "--title", ""])
+            self.assertEqual(code3, 0)
+            skip_fetch.assert_not_called()
+            loaded3 = load_config(cfg_path, migrate=False)
+            self.assertEqual(loaded3.shows[2].media_id, "s99")
+            self.assertIsNone(loaded3.shows[2].title)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    nekopull.main(["--config", str(cfg_path), "add", "s100", "--fetch-title"])
+            self.assertEqual(cm.exception.code, 2)
+
+            with mock.patch("nekopull.media_title", side_effect=nekopull.NekobtError("offline")), \
+                    self.assertLogs("nekopull", level="WARNING") as err_logs, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code4 = nekopull.main(["--config", str(cfg_path), "add", "s101"])
+            self.assertEqual(code4, 0)
+            self.assertIn("could not fetch title", "\n".join(err_logs.output))
+
+            with mock.patch("nekopull.media_title", return_value=None), \
+                    self.assertLogs("nekopull", level="WARNING") as none_logs, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code5 = nekopull.main(["--config", str(cfg_path), "add", "s102"])
+            self.assertEqual(code5, 0)
+            self.assertIn("no title found", "\n".join(none_logs.output))
+            loaded4 = load_config(cfg_path, migrate=False)
+            self.assertIsNone(loaded4.shows[3].title)
+            self.assertIsNone(loaded4.shows[4].title)
+
     def test_cli_add_rejects_duplicates_and_invalid_values_without_touching_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "keyring"\n\n[[show]]\nmedia_id = "s1"\ntitle = "One"\n')
             before = path.read_text(encoding="utf-8")
             with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+                    mock.patch("nekopull.media_title", return_value="Two") as fetch, \
                     contextlib.redirect_stderr(io.StringIO()), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "S1"]), 2)
@@ -1032,13 +1066,16 @@ class ShowManagementTest(unittest.TestCase):
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--levels", "-1"]), 2)
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--begin", "nope"]), 2)
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "bad id"]), 2)
+                fetch.assert_not_called()
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "s2", "--dry-run"]), 0)
+            fetch.assert_called_once_with("", "s2")
             self.assertEqual(path.read_text(encoding="utf-8"), before)
 
     def test_cli_add_lowercases_media_id_and_warns_on_unusual_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
-            with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch("nekopull.media_title", return_value="Sample"), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(nekopull.main(["--config", str(path), "add", "S1539"]), 0)
                 with self.assertLogs("nekopull", level="WARNING") as logs:
                     self.assertEqual(nekopull.main(["--config", str(path), "add", "custom-id"]), 0)
@@ -1140,16 +1177,17 @@ class ShowManagementTest(unittest.TestCase):
     def test_add_remove_edit_write_errors_log_and_return_2(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            for argv in (
-                ["--config", str(path), "add", "s2"],
-                ["--config", str(path), "edit", "s1", "--title", "New"],
-                ["--config", str(path), "remove", "s1"],
-            ):
-                with mock.patch("nekopull._atomic_write_text", side_effect=OSError("disk full")), \
-                        self.assertLogs("nekopull", level="ERROR") as logs:
-                    code = nekopull.main(argv)
-                self.assertEqual(code, 2, argv)
-                self.assertIn("cannot write", "\n".join(logs.output))
+            with mock.patch("nekopull.media_title", return_value="Two"):
+                for argv in (
+                    ["--config", str(path), "add", "s2"],
+                    ["--config", str(path), "edit", "s1", "--title", "New"],
+                    ["--config", str(path), "remove", "s1"],
+                ):
+                    with mock.patch("nekopull._atomic_write_text", side_effect=OSError("disk full")), \
+                            self.assertLogs("nekopull", level="ERROR") as logs:
+                        code = nekopull.main(argv)
+                    self.assertEqual(code, 2, argv)
+                    self.assertIn("cannot write", "\n".join(logs.output))
 
     def test_cli_remove_and_forget(self):
         with tempfile.TemporaryDirectory() as tmp:
