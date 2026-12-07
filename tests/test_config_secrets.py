@@ -11,6 +11,7 @@ import os
 import stat
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,9 +26,15 @@ from nekopull import (  # noqa: E402
     ClientConfig,
     ConfigError,
     Transmission,
+    config as nekopull_config,
+    constants as nekopull_constants,
     load_config,
     make_client,
+    parsing as nekopull_parsing,
+    secrets as nekopull_secrets,
+    toml_io as nekopull_toml_io,
 )
+from nekopull.commands import run as nekopull_run  # noqa: E402
 from tests.helpers import write_config  # noqa: E402
 
 
@@ -43,11 +50,11 @@ def _make_fake_advapi32(store: dict[str, tuple[str, bytes]], freed: list[bool], 
 
         def CredReadW(self, target, cred_type, flags, out_ptr):  # noqa: N802
             if target not in store:
-                last_err[0] = nekopull._WIN_ERROR_NOT_FOUND
+                last_err[0] = nekopull_secrets._WIN_ERROR_NOT_FOUND
                 return 0
             username, blob = store[target]
             buf = (ctypes.c_ubyte * len(blob))(*blob)
-            cred = nekopull._CREDENTIALW(
+            cred = nekopull_secrets._CREDENTIALW(
                 Type=cred_type,
                 TargetName=target,
                 CredentialBlobSize=len(blob),
@@ -379,36 +386,36 @@ class ConfigTest(unittest.TestCase):
 
     def test_windows_download_dir_and_reserved_names(self):
         self.assertEqual(
-            nekopull._resolve_download_dir(r"C:\Downloads", True, "Show: Name?", "s1"),
+            nekopull_run._resolve_download_dir(r"C:\Downloads", True, "Show: Name?", "s1"),
             r"C:\Downloads\Show Name",
         )
         self.assertEqual(
-            nekopull._resolve_download_dir("C:/Downloads", "Anime/Show", "Ignored", "s1"),
+            nekopull_run._resolve_download_dir("C:/Downloads", "Anime/Show", "Ignored", "s1"),
             r"C:\Downloads\Anime\Show",
         )
         self.assertEqual(
-            nekopull._resolve_download_dir(r"\\server\share\tv", True, "CON", "s1"),
+            nekopull_run._resolve_download_dir(r"\\server\share\tv", True, "CON", "s1"),
             r"\\server\share\tv\s1",
         )
-        self.assertEqual(nekopull._safe_subdir_name("NUL", "s1"), "s1")
-        self.assertEqual(nekopull._safe_subdir_name("com1.2", "s1"), "s1")
+        self.assertEqual(nekopull_config._safe_subdir_name("NUL", "s1"), "s1")
+        self.assertEqual(nekopull_config._safe_subdir_name("com1.2", "s1"), "s1")
 
     def test_default_paths_on_windows(self):
         env = {
             "APPDATA": r"C:\Users\me\AppData\Roaming",
             "LOCALAPPDATA": r"C:\Users\me\AppData\Local",
         }
-        with mock.patch("nekopull.sys.platform", "win32"), \
+        with mock.patch("nekopull.constants.sys.platform", "win32"), \
                 mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                nekopull._default_config_path(),
+                nekopull_constants._default_config_path(),
                 Path(r"C:\Users\me\AppData\Roaming") / "nekopull/config.toml",
             )
             self.assertEqual(
-                nekopull._default_state_path(),
+                nekopull_constants._default_state_path(),
                 Path(r"C:\Users\me\AppData\Local") / "nekopull/state.db",
             )
-        with mock.patch("nekopull.sys.platform", "win32"), mock.patch.dict(
+        with mock.patch("nekopull.constants.sys.platform", "win32"), mock.patch.dict(
             os.environ,
             {
                 "USERPROFILE": str(Path.home()),
@@ -417,22 +424,22 @@ class ConfigTest(unittest.TestCase):
             },
             clear=True,
         ):
-            self.assertEqual(nekopull._default_config_path(), Path.home() / "alt/cfg.toml")
-            self.assertEqual(nekopull._default_state_path(), Path.home() / "alt/st.db")
+            self.assertEqual(nekopull_constants._default_config_path(), Path.home() / "alt/cfg.toml")
+            self.assertEqual(nekopull_constants._default_state_path(), Path.home() / "alt/st.db")
 
     def test_safe_subdir_name(self):
-        self.assertEqual(nekopull._safe_subdir_name("Normal Title", "s1"), "Normal Title")
+        self.assertEqual(nekopull_config._safe_subdir_name("Normal Title", "s1"), "Normal Title")
         self.assertEqual(
-            nekopull._safe_subdir_name("Frieren: Beyond Journey's End", "s1"),
+            nekopull_config._safe_subdir_name("Frieren: Beyond Journey's End", "s1"),
             "Frieren Beyond Journey's End",
         )
-        self.assertEqual(nekopull._safe_subdir_name("Fate/stay night", "s1"), "Fate stay night")
+        self.assertEqual(nekopull_config._safe_subdir_name("Fate/stay night", "s1"), "Fate stay night")
         self.assertEqual(
-            nekopull._safe_subdir_name("Kaguya-sama: Love Is War?", "s1"),
+            nekopull_config._safe_subdir_name("Kaguya-sama: Love Is War?", "s1"),
             "Kaguya-sama Love Is War",
         )
-        self.assertEqual(nekopull._safe_subdir_name(".hack//SIGN", "s1"), "hack SIGN")
-        self.assertEqual(nekopull._safe_subdir_name('.. / : * ? " < > | ..', "s99"), "s99")
+        self.assertEqual(nekopull_config._safe_subdir_name(".hack//SIGN", "s1"), "hack SIGN")
+        self.assertEqual(nekopull_config._safe_subdir_name('.. / : * ? " < > | ..', "s99"), "s99")
 
     def test_unknown_client(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -465,8 +472,12 @@ class ConfigTest(unittest.TestCase):
             )
             config = load_config(path, migrate=False)
             self.assertEqual(config.interval, "6h")
-            self.assertEqual(nekopull._daemon_interval(config, SimpleNamespace(interval=None)), 21600)
-            self.assertEqual(nekopull._daemon_interval(config, SimpleNamespace(interval="30m")), 1800)
+            self.assertEqual(
+                nekopull_run._daemon_interval(config, SimpleNamespace(interval=None)), 21600
+            )
+            self.assertEqual(
+                nekopull_run._daemon_interval(config, SimpleNamespace(interval="30m")), 1800
+            )
 
     def test_bad_interval_in_the_config_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -477,11 +488,11 @@ class ConfigTest(unittest.TestCase):
                 load_config(path, migrate=False)
 
     def test_interval_parsing(self):
-        self.assertEqual(nekopull._parse_interval("1d"), 86400)
-        self.assertEqual(nekopull._parse_interval("30m"), 1800)
-        self.assertEqual(nekopull._parse_interval("2h"), 7200)
+        self.assertEqual(nekopull_parsing._parse_interval("1d"), 86400)
+        self.assertEqual(nekopull_parsing._parse_interval("30m"), 1800)
+        self.assertEqual(nekopull_parsing._parse_interval("2h"), 7200)
         with self.assertRaises(ConfigError):
-            nekopull._parse_interval("daily")
+            nekopull_parsing._parse_interval("daily")
 
     def test_state_path_expands_tilde(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -529,7 +540,7 @@ class ConfigTest(unittest.TestCase):
                 )
                 with self.assertRaises(ConfigError):
                     load_config(path, migrate=False)
-        self.assertEqual(nekopull._safe_subdir_name("Title. .", "s1"), "Title")
+        self.assertEqual(nekopull_config._safe_subdir_name("Title. .", "s1"), "Title")
 
     def test_load_config_wraps_os_error_as_config_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -539,7 +550,7 @@ class ConfigTest(unittest.TestCase):
     def test_zero_interval_rejected(self):
         for bad in ("0s", "0m", "0h", "0d"):
             with self.assertRaises(ConfigError):
-                nekopull._parse_interval(bad)
+                nekopull_parsing._parse_interval(bad)
 
     def test_load_config_rejects_wrong_toml_types(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -598,7 +609,7 @@ class ConfigTest(unittest.TestCase):
 class TomlAndAtomicWriteTest(unittest.TestCase):
     def test_toml_string_escapes_del_and_round_trips(self):
         value = 'line1\n"quoted"\\slash\t\x7f日本語'
-        encoded = nekopull._toml_string(value)
+        encoded = nekopull_toml_io._toml_string(value)
         self.assertNotIn("\x7f", encoded)
         self.assertIn(r"\u007f", encoded)
 
@@ -612,40 +623,43 @@ class TomlAndAtomicWriteTest(unittest.TestCase):
                 }
             ],
         }
-        dumped = nekopull._dump_config_toml(raw)
+        dumped = nekopull_toml_io._dump_config_toml(raw)
         self.assertNotIn("\x7f", dumped)
-        parsed = nekopull.tomllib.loads(dumped)
+        parsed = tomllib.loads(dumped)
         self.assertEqual(parsed, raw)
 
     def test_toml_key_and_value_edge_cases(self):
-        self.assertEqual(nekopull._toml_key("media_id-1"), "media_id-1")
-        self.assertEqual(nekopull._toml_key("weird key\x7f"), r'"weird key\u007f"')
-        self.assertEqual(nekopull._toml_value(True), "true")
-        self.assertEqual(nekopull._toml_value(False), "false")
-        self.assertEqual(nekopull._toml_value(42), "42")
-        self.assertEqual(nekopull._toml_value(["a\x7f", 1]), r'["a\u007f", 1]')
-        self.assertEqual(nekopull._toml_value({"k\x7f": "v\x7f", "skip": None}), r'{ "k\u007f" = "v\u007f" }')
+        self.assertEqual(nekopull_toml_io._toml_key("media_id-1"), "media_id-1")
+        self.assertEqual(nekopull_toml_io._toml_key("weird key\x7f"), r'"weird key\u007f"')
+        self.assertEqual(nekopull_toml_io._toml_value(True), "true")
+        self.assertEqual(nekopull_toml_io._toml_value(False), "false")
+        self.assertEqual(nekopull_toml_io._toml_value(42), "42")
+        self.assertEqual(nekopull_toml_io._toml_value(["a\x7f", 1]), r'["a\u007f", 1]')
+        self.assertEqual(
+            nekopull_toml_io._toml_value({"k\x7f": "v\x7f", "skip": None}),
+            r'{ "k\u007f" = "v\u007f" }',
+        )
         with self.assertRaises(TypeError):
-            nekopull._toml_value({1, 2})
+            nekopull_toml_io._toml_value({1, 2})
 
     def test_atomic_write_text_permissions_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "sub" / "config.toml"
-            nekopull._atomic_write_text(target, "first\n")
+            nekopull_toml_io._atomic_write_text(target, "first\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "first\n")
             self.assertEqual([p.name for p in target.parent.iterdir()], ["config.toml"])
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
                 os.chmod(target, 0o640)
 
-            nekopull._atomic_write_text(target, "second\n")
+            nekopull_toml_io._atomic_write_text(target, "second\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "second\n")
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
 
-            with mock.patch("nekopull.os.replace", side_effect=OSError("boom")):
+            with mock.patch("nekopull.toml_io.os.replace", side_effect=OSError("boom")):
                 with self.assertRaises(OSError):
-                    nekopull._atomic_write_text(target, "corrupt\n")
+                    nekopull_toml_io._atomic_write_text(target, "corrupt\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "second\n")
             self.assertEqual([p.name for p in target.parent.iterdir()], ["config.toml"])
 
@@ -654,8 +668,8 @@ class SecretsTest(unittest.TestCase):
     def test_load_config_validates_before_migrating_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             no_shows = write_config(tmp, 'apikey = "plain"\n')
-            with mock.patch("nekopull.secret_store_available", return_value=True), \
-                    mock.patch("nekopull.store_secret") as store:
+            with mock.patch("nekopull.secrets.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.secrets.store_secret") as store:
                 with self.assertRaises(ConfigError):
                     load_config(no_shows, migrate=True)
             store.assert_not_called()
@@ -663,8 +677,8 @@ class SecretsTest(unittest.TestCase):
             bad_interval = write_config(
                 tmp, 'apikey = "plain"\ninterval = "0m"\n\n[[show]]\nmedia_id = "s1"\n'
             )
-            with mock.patch("nekopull.secret_store_available", return_value=True), \
-                    mock.patch("nekopull.store_secret") as store:
+            with mock.patch("nekopull.secrets.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.secrets.store_secret") as store:
                 with self.assertRaises(ConfigError):
                     load_config(bad_interval, migrate=True)
             store.assert_not_called()
@@ -680,10 +694,10 @@ class SecretsTest(unittest.TestCase):
             )
             if sys.platform != "win32":
                 os.chmod(path, 0o600)
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ):
                 cfg = load_config(path)
@@ -700,10 +714,10 @@ class SecretsTest(unittest.TestCase):
     def test_key_migrated_to_libsecret(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "secret-value"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ) as run:
                 config = load_config(path)
@@ -720,17 +734,17 @@ class SecretsTest(unittest.TestCase):
             path = write_config(
                 tmp, 'apikey = "secret-value"  # inline\n\n[[show]]\nmedia_id = "s1"\ntitle = "Show One"\n'
             )
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ):
                 load_config(path)
             text = path.read_text(encoding="utf-8")
             self.assertIn('apikey = "keyring"', text)
             self.assertNotIn("# inline", text)
-            parsed = nekopull.tomllib.loads(text)
+            parsed = tomllib.loads(text)
             self.assertEqual(parsed["apikey"], "keyring")
             self.assertEqual(parsed["show"], [{"media_id": "s1", "title": "Show One"}])
 
@@ -741,10 +755,10 @@ class SecretsTest(unittest.TestCase):
                 'apikey = "k"\n\n[client]\nusername = "box"\npassword = "hunter2"\n\n'
                 '[[show]]\nmedia_id = "s1"\n',
             )
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ) as run:
                 config = load_config(path)
@@ -767,9 +781,9 @@ class SecretsTest(unittest.TestCase):
             def fake_run(args, **kwargs):
                 return SimpleNamespace(returncode=0, stdout=stored[args[-1]] + "\n", stderr="")
 
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
-                    mock.patch("nekopull.subprocess.run", side_effect=fake_run):
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
+                    mock.patch("nekopull.secrets.subprocess.run", side_effect=fake_run):
                 config = load_config(path)
             self.assertEqual(config.apikey, "key")
             self.assertEqual(config.client.username, "box")
@@ -787,9 +801,9 @@ class SecretsTest(unittest.TestCase):
                 code = 0 if "store" in args else 1
                 return SimpleNamespace(returncode=code, stdout="", stderr="")
 
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
-                    mock.patch("nekopull.subprocess.run", side_effect=fake_run):
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
+                    mock.patch("nekopull.secrets.subprocess.run", side_effect=fake_run):
                 with self.assertRaises(ConfigError) as caught:
                     load_config(path)
             self.assertIn("client-password", str(caught.exception))
@@ -797,10 +811,10 @@ class SecretsTest(unittest.TestCase):
     def test_stub_without_stored_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=1, stdout="", stderr=""),
                     ):
                 with self.assertRaises(ConfigError):
@@ -812,10 +826,10 @@ class SecretsTest(unittest.TestCase):
         last_err = [0]
         fake_dll = _make_fake_advapi32(store, freed, last_err)
 
-        with mock.patch("nekopull.sys.platform", "win32"), \
-                mock.patch("nekopull._wincred_dll", return_value=fake_dll), \
+        with mock.patch("nekopull.secrets.sys.platform", "win32"), \
+                mock.patch("nekopull.secrets._wincred_dll", return_value=fake_dll), \
                 mock.patch(
-                    "nekopull.ctypes.get_last_error",
+                    "nekopull.secrets.ctypes.get_last_error",
                     side_effect=lambda: last_err[0],
                     create=True,
                 ):
@@ -848,10 +862,10 @@ class SecretsTest(unittest.TestCase):
         fake_dll = _make_fake_advapi32(store, freed, last_err)
         name = "unicode-key"
 
-        with mock.patch("nekopull.sys.platform", "win32"), \
-                mock.patch("nekopull._wincred_dll", return_value=fake_dll), \
+        with mock.patch("nekopull.secrets.sys.platform", "win32"), \
+                mock.patch("nekopull.secrets._wincred_dll", return_value=fake_dll), \
                 mock.patch(
-                    "nekopull.ctypes.get_last_error",
+                    "nekopull.secrets.ctypes.get_last_error",
                     side_effect=lambda: last_err[0],
                     create=True,
                 ):
@@ -869,7 +883,7 @@ class SecretsTest(unittest.TestCase):
             path = write_config(
                 tmp, 'apikey = "libsecret"  # key\n\n[[show]]\nmedia_id = "s1"  # One\n'
             )
-            with mock.patch("nekopull.read_secret") as read:
+            with mock.patch("nekopull.secrets.read_secret") as read:
                 config = load_config(path, migrate=False, resolve=False)
             read.assert_not_called()
             self.assertEqual(config.apikey, "")
@@ -879,9 +893,9 @@ class SecretsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
             cache: dict[str, str] = {}
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
-                    mock.patch("nekopull.read_secret", return_value="first") as read:
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
+                    mock.patch("nekopull.secrets.read_secret", return_value="first") as read:
                 load_config(path, migrate=False, cache=cache)
                 # a later reload must not hit the keyring again
                 path.write_text('apikey = "libsecret"\n\n[[show]]\nmedia_id = "s2"\n')
@@ -894,33 +908,33 @@ class SecretsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
             cache: dict[str, str] = {}
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
-                    mock.patch("nekopull.read_secret", return_value="old"):
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
+                    mock.patch("nekopull.secrets.read_secret", return_value="old"):
                 load_config(path, migrate=False, cache=cache)
             path.write_text('apikey = "new"\n\n[[show]]\nmedia_id = "s1"\n')
             self.assertEqual(load_config(path, migrate=False, cache=cache).apikey, "new")
             self.assertEqual(cache["apikey"], "new")
 
     def test_secret_tool_detection(self):
-        with mock.patch("nekopull.shutil.which", return_value="/usr/bin/secret-tool"):
+        with mock.patch("nekopull.secrets.shutil.which", return_value="/usr/bin/secret-tool"):
             self.assertTrue(nekopull.secret_tool_available())
-        with mock.patch("nekopull.shutil.which", return_value=None):
+        with mock.patch("nekopull.secrets.shutil.which", return_value=None):
             self.assertFalse(nekopull.secret_tool_available())
 
     def test_secret_reads_preserve_boundary_whitespace(self):
-        with mock.patch("nekopull.sys.platform", "linux"), \
-                mock.patch("nekopull.secret_tool_available", return_value=True), \
+        with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                 mock.patch(
-                    "nekopull.subprocess.run",
+                    "nekopull.secrets.subprocess.run",
                     return_value=SimpleNamespace(returncode=0, stdout="  p@ss  \n", stderr=""),
                 ):
             self.assertEqual(nekopull.read_secret("client-password"), "  p@ss  ")
 
         raw = "  w@ss  ".encode("utf-16-le")
         buf = (ctypes.c_ubyte * len(raw))(*raw)
-        cred = nekopull._CREDENTIALW(
-            Type=nekopull._CRED_TYPE_GENERIC,
+        cred = nekopull_secrets._CREDENTIALW(
+            Type=nekopull_secrets._CRED_TYPE_GENERIC,
             TargetName="nekopull/client-password",
             CredentialBlobSize=len(raw),
             CredentialBlob=buf,
@@ -935,17 +949,17 @@ class SecretsTest(unittest.TestCase):
             def CredFree(self, _ptr):  # noqa: N802
                 pass
 
-        with mock.patch("nekopull.sys.platform", "win32"), \
-                mock.patch("nekopull._wincred_dll", return_value=FakeDll()):
-            self.assertEqual(nekopull._wincred_read("client-password"), "  w@ss  ")
+        with mock.patch("nekopull.secrets.sys.platform", "win32"), \
+                mock.patch("nekopull.secrets._wincred_dll", return_value=FakeDll()):
+            self.assertEqual(nekopull_secrets._wincred_read("client-password"), "  w@ss  ")
 
     def test_stub_config_four_quote_multiline_and_non_string_credential(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = """foo""""\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
                     mock.patch(
-                        "nekopull.subprocess.run",
+                        "nekopull.secrets.subprocess.run",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
                     ):
                 cfg = load_config(path)
@@ -955,8 +969,8 @@ class SecretsTest(unittest.TestCase):
             non_str = write_config(
                 tmp, 'apikey = "k"\n\n[client]\npassword = 123456\n\n[[show]]\nmedia_id = "s1"\n'
             )
-            with mock.patch("nekopull.secret_store_available", return_value=True), \
-                    mock.patch("nekopull.store_secret") as store:
+            with mock.patch("nekopull.secrets.secret_store_available", return_value=True), \
+                    mock.patch("nekopull.secrets.store_secret") as store:
                 with self.assertRaises(ConfigError):
                     load_config(non_str, migrate=True)
             store.assert_not_called()

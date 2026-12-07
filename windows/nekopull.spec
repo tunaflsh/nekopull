@@ -2,7 +2,7 @@
 from pathlib import Path
 
 root = Path(SPECPATH).parent
-script = str(root / "nekopull.py")
+script = str(root / "nekopull" / "__main__.py")
 
 a = Analysis(
     [script],

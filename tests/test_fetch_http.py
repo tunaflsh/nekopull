@@ -19,7 +19,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import nekopull  # noqa: E402
-from nekopull import ClientConfig, ClientError, Transmission  # noqa: E402
+from nekopull import ClientConfig, ClientError, Transmission, api as nekopull_api  # noqa: E402
 from tests.helpers import EPISODES, ITEM, make_release  # noqa: E402
 
 
@@ -35,12 +35,12 @@ class FetchTest(unittest.TestCase):
                 or {"data": {"results": [ITEM], "media": {"episodes": list(EPISODES.values())}}}
             ).encode()
 
-        original = nekopull.http_get
-        nekopull.http_get = fake_get
+        original = nekopull_api.http_get
+        nekopull_api.http_get = fake_get
         try:
             releases = nekopull.fetch_releases("key", "s1477", **kwargs)
         finally:
-            nekopull.http_get = original
+            nekopull_api.http_get = original
         query = {
             key: value[0]
             for key, value in urllib.parse.parse_qs(
@@ -89,7 +89,7 @@ class FetchTest(unittest.TestCase):
             captured["headers"] = options.get("headers") or {}
             return b'{"data": {"results": [], "media": {"episodes": []}}}'
 
-        with mock.patch("nekopull.http_get", fake_get):
+        with mock.patch("nekopull.api.http_get", fake_get):
             nekopull.fetch_releases("", "s1")
         self.assertEqual(captured["headers"], {})
 
@@ -102,7 +102,7 @@ class FetchTest(unittest.TestCase):
                 return "Title", [make_release(season=3, episode=2), make_release(season=3, episode=1)]
             return "Title", [make_release(season=2, episode=5)]
 
-        with mock.patch("nekopull._fetch_page", side_effect=fake_page):
+        with mock.patch("nekopull.api._fetch_page", side_effect=fake_page):
             releases, title = nekopull.fetch_feed("k", "s1", limit=2)
         self.assertEqual(seen_offsets, [0, 2])
         self.assertEqual(len(releases), 3)
@@ -118,7 +118,7 @@ class FetchTest(unittest.TestCase):
                 make_release(season=1, episode=4, uploaded_at=1000),
             ]
 
-        with mock.patch("nekopull._fetch_page", side_effect=fake_page):
+        with mock.patch("nekopull.api._fetch_page", side_effect=fake_page):
             releases, _ = nekopull.fetch_feed("k", "s1", limit=2, since=1500)
         self.assertEqual(seen_offsets, [0])
         self.assertEqual(len(releases), 2)
@@ -135,7 +135,7 @@ class FetchTest(unittest.TestCase):
                 ]
             return "Title", []
 
-        with mock.patch("nekopull._fetch_page", side_effect=fake_page):
+        with mock.patch("nekopull.api._fetch_page", side_effect=fake_page):
             nekopull.fetch_feed("k", "s1", limit=2, since=2000)
         self.assertEqual(seen_offsets, [0, 2])
 
@@ -148,7 +148,7 @@ class FetchTest(unittest.TestCase):
                 ]
             return None, [make_release(season=1, episode=0, uploaded_at=2400)]
 
-        with mock.patch("nekopull._fetch_page", side_effect=fake_page_none):
+        with mock.patch("nekopull.api._fetch_page", side_effect=fake_page_none):
             releases, title = nekopull.fetch_feed("k", "s1", limit=2)
         self.assertEqual(len(releases), 3)
         self.assertEqual(title, "Page One Title")
@@ -161,11 +161,11 @@ class FetchTest(unittest.TestCase):
                 ]
             return "   ", []
 
-        with mock.patch("nekopull._fetch_page", side_effect=fake_page_blank):
+        with mock.patch("nekopull.api._fetch_page", side_effect=fake_page_blank):
             _, title2 = nekopull.fetch_feed("k", "s1", limit=2)
         self.assertEqual(title2, "First Title")
 
-        with mock.patch("nekopull._fetch_page", return_value=("   ", [])):
+        with mock.patch("nekopull.api._fetch_page", return_value=("   ", [])):
             _, empty_title = nekopull.fetch_feed("k", "s1", limit=2)
         self.assertIsNone(empty_title)
 
@@ -195,7 +195,7 @@ class HttpTest(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with mock.patch("nekopull.time.sleep"):
+            with mock.patch("nekopull.api.time.sleep"):
                 body = nekopull.http_get(f"http://127.0.0.1:{server.server_address[1]}/")
         finally:
             server.shutdown()
@@ -205,19 +205,19 @@ class HttpTest(unittest.TestCase):
 
     def test_lookup_media(self):
         payload = '{"data": {"results": [{"id": "s1", "title": "One"}]}}'
-        with mock.patch("nekopull.http_get", return_value=payload.encode()):
+        with mock.patch("nekopull.api.http_get", return_value=payload.encode()):
             results = nekopull.lookup_media("one")
         self.assertEqual(results[0]["id"], "s1")
 
     def test_lookup_media_error(self):
-        with mock.patch("nekopull.http_get", return_value=b'{"error": true, "message": "no"}'):
+        with mock.patch("nekopull.api.http_get", return_value=b'{"error": true, "message": "no"}'):
             with self.assertRaises(nekopull.NekobtError):
                 nekopull.lookup_media("one")
 
     def test_network_timeout_retries_and_final_429_does_not_sleep(self):
         sleeps: list[float] = []
-        with mock.patch("nekopull.urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
-                mock.patch("nekopull.time.sleep", side_effect=sleeps.append):
+        with mock.patch("nekopull.api.urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
+                mock.patch("nekopull.api.time.sleep", side_effect=sleeps.append):
             with self.assertRaises(nekopull.NekobtError):
                 nekopull.http_get("https://example.invalid/", attempts=2)
         self.assertEqual(len(sleeps), 1)
@@ -226,14 +226,14 @@ class HttpTest(unittest.TestCase):
         hdrs = http.client.HTTPMessage()
         hdrs["Retry-After"] = "5"
         err = urllib.error.HTTPError("https://example.invalid/", 429, "Too Many Requests", hdrs, None)
-        with mock.patch("nekopull.urllib.request.urlopen", side_effect=err), \
-                mock.patch("nekopull.time.sleep", side_effect=sleeps.append):
+        with mock.patch("nekopull.api.urllib.request.urlopen", side_effect=err), \
+                mock.patch("nekopull.api.time.sleep", side_effect=sleeps.append):
             with self.assertRaises(nekopull.NekobtError):
                 nekopull.http_get("https://example.invalid/", attempts=1)
         self.assertEqual(sleeps, [])
 
         client = Transmission(ClientConfig())
-        with mock.patch("nekopull.urllib.request.urlopen", side_effect=TimeoutError("rpc timeout")):
+        with mock.patch("nekopull.clients.urllib.request.urlopen", side_effect=TimeoutError("rpc timeout")):
             with self.assertRaises(ClientError):
                 client.version()
 

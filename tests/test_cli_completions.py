@@ -28,7 +28,12 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import nekopull  # noqa: E402
-from nekopull import State, load_config  # noqa: E402
+from nekopull import (  # noqa: E402
+    State,
+    completions as nekopull_completions,
+    constants as nekopull_constants,
+    load_config,
+)
 from tests.helpers import make_release, write_config  # noqa: E402
 
 
@@ -36,7 +41,12 @@ class CliTest(unittest.TestCase):
     def test_parser_wires_commands(self):
         parser = nekopull.build_parser()
         self.assertEqual(parser.parse_args(["run", "--dry-run"]).dry_run, True)
+        self.assertEqual(parser.parse_args(["run", "s1", "s2"]).shows, ["s1", "s2"])
+        self.assertEqual(parser.parse_args(["list"]).media_id, None)
+        self.assertEqual(parser.parse_args(["list", "s1"]).media_id, "s1")
         self.assertEqual(parser.parse_args(["lookup", "x"]).command, "lookup")
+        self.assertEqual(parser.parse_args(["lookup", "foo", "bar"]).query, ["foo", "bar"])
+        self.assertEqual(parser.parse_args(["add", "s1", "s2"]).shows, ["s1", "s2"])
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_info:
             parser.parse_args(["--version"])
         self.assertEqual(exit_info.exception.code, 0)
@@ -50,7 +60,7 @@ class CliTest(unittest.TestCase):
                 '[[show]]\nmedia_id = "s1"  # One\n',
             )
             buffer = io.StringIO()
-            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
+            with mock.patch("nekopull.secrets.read_secret", side_effect=AssertionError("keyring used")), \
                     contextlib.redirect_stdout(buffer):
                 code = nekopull.main(["--config", str(path), "list"])
             self.assertEqual(code, 0)
@@ -60,15 +70,15 @@ class CliTest(unittest.TestCase):
     def test_dry_run_never_asks_for_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.read_secret", side_effect=AssertionError("keyring used")), \
-                    mock.patch("nekopull._run_once", return_value=0):
+            with mock.patch("nekopull.secrets.read_secret", side_effect=AssertionError("keyring used")), \
+                    mock.patch("nekopull.commands.run._run_once", return_value=0):
                 self.assertEqual(nekopull.main(["--config", str(path), "run", "--dry-run"]), 0)
 
     def test_run_still_resolves_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(tmp, 'apikey = "libsecret"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.read_secret", return_value="key") as read, \
-                    mock.patch("nekopull._run_once", return_value=0) as run:
+            with mock.patch("nekopull.secrets.read_secret", return_value="key") as read, \
+                    mock.patch("nekopull.commands.run._run_once", return_value=0) as run:
                 self.assertEqual(nekopull.main(["--config", str(path), "run"]), 0)
             read.assert_called_once_with("apikey")
             self.assertEqual(run.call_count, 1)
@@ -85,14 +95,14 @@ class CliTest(unittest.TestCase):
             def fake_run(args, **kwargs):
                 return SimpleNamespace(returncode=0, stdout=stored[args[-1]] + "\n", stderr="")
 
-            with mock.patch("nekopull.sys.platform", "linux"), \
-                    mock.patch("nekopull.secret_tool_available", return_value=True), \
-                    mock.patch("nekopull.subprocess.run", side_effect=fake_run) as run:
+            with mock.patch("nekopull.secrets.sys.platform", "linux"), \
+                    mock.patch("nekopull.secrets.secret_tool_available", return_value=True), \
+                    mock.patch("nekopull.secrets.subprocess.run", side_effect=fake_run) as run:
                 config = load_config(path)
                 lookups_before = run.call_count
                 options = SimpleNamespace(interval="1h", dry_run=True, config=path)
-                with mock.patch("nekopull._run_once"), \
-                        mock.patch("nekopull.time.sleep", side_effect=KeyboardInterrupt):
+                with mock.patch("nekopull.commands.run._run_once"), \
+                        mock.patch("nekopull.commands.run.time.sleep", side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         nekopull.command_daemon(config, options)
             self.assertEqual(lookups_before, 3)  # one per credential, no re-write
@@ -103,8 +113,8 @@ class CliTest(unittest.TestCase):
             path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
             config = load_config(path, migrate=False)
             options = SimpleNamespace(interval="1h", dry_run=False, config=path)
-            with mock.patch("nekopull._run_once") as run, \
-                    mock.patch("nekopull.time.sleep", side_effect=KeyboardInterrupt):
+            with mock.patch("nekopull.commands.run._run_once") as run, \
+                    mock.patch("nekopull.commands.run.time.sleep", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     nekopull.command_daemon(config, options)
             self.assertEqual(run.call_count, 1)
@@ -128,11 +138,11 @@ class CliTest(unittest.TestCase):
                     raise KeyboardInterrupt
                 now[0] += seconds
 
-            with mock.patch("nekopull.time.monotonic", side_effect=lambda: now[0]), \
-                    mock.patch("nekopull.time.sleep", side_effect=fake_sleep), \
-                    mock.patch("nekopull._config_mtime", side_effect=fake_mtime), \
-                    mock.patch("nekopull.load_config", return_value=config) as reload_cfg, \
-                    mock.patch("nekopull._run_once") as run:
+            with mock.patch("nekopull.commands.run.time.monotonic", side_effect=lambda: now[0]), \
+                    mock.patch("nekopull.commands.run.time.sleep", side_effect=fake_sleep), \
+                    mock.patch("nekopull.commands.run._config_mtime", side_effect=fake_mtime), \
+                    mock.patch("nekopull.config.load_config", return_value=config) as reload_cfg, \
+                    mock.patch("nekopull.commands.run._run_once") as run:
                 with self.assertRaises(KeyboardInterrupt):
                     nekopull.command_daemon(config, options)
             self.assertEqual(reload_cfg.call_count, 1)
@@ -182,10 +192,10 @@ class CliTest(unittest.TestCase):
                 if phase3_at[0] is not None and now[0] >= phase3_at[0] + 10.0:
                     raise KeyboardInterrupt
 
-            with mock.patch("nekopull.time.monotonic", side_effect=lambda: now[0]), \
-                    mock.patch("nekopull.time.sleep", side_effect=fake_sleep), \
-                    mock.patch("nekopull._config_mtime", side_effect=fake_mtime), \
-                    mock.patch("nekopull._run_once", side_effect=fake_run_once), \
+            with mock.patch("nekopull.commands.run.time.monotonic", side_effect=lambda: now[0]), \
+                    mock.patch("nekopull.commands.run.time.sleep", side_effect=fake_sleep), \
+                    mock.patch("nekopull.commands.run._config_mtime", side_effect=fake_mtime), \
+                    mock.patch("nekopull.commands.run._run_once", side_effect=fake_run_once), \
                     self.assertLogs("nekopull", level="INFO") as logs:
                 code = nekopull.main(["--config", str(cfg_path), "daemon"])
 
@@ -207,9 +217,9 @@ class CliTest(unittest.TestCase):
                     nekopull.LOG.info("poll cycle entry %d with enough text to rotate", idx)
                 return 0
 
-            with mock.patch("nekopull.LOG_MAX_BYTES", 120), \
-                    mock.patch("nekopull.secret_store_available", return_value=False), \
-                    mock.patch("nekopull._run_once", side_effect=fake_run), \
+            with mock.patch("nekopull.constants.LOG_MAX_BYTES", 120), \
+                    mock.patch("nekopull.secrets.secret_store_available", return_value=False), \
+                    mock.patch("nekopull.commands.run._run_once", side_effect=fake_run), \
                     contextlib.redirect_stderr(io.StringIO()):
                 code = nekopull.main(
                     [
@@ -236,8 +246,8 @@ class CliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "nekopull.log"
             missing_cfg = Path(tmp) / "missing.toml"
-            with mock.patch("nekopull.sys.stderr", None), \
-                    mock.patch("nekopull._default_log_path", return_value=log_path):
+            with mock.patch("nekopull.cli.sys.stderr", None), \
+                    mock.patch("nekopull.constants._default_log_path", return_value=log_path):
                 code = nekopull.main(["--config", str(missing_cfg), "daemon"])
             self.assertEqual(code, 2)
             self.assertTrue(log_path.exists())
@@ -252,10 +262,10 @@ class CliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "nekopull.log"
             cfg_path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
-            with mock.patch("nekopull.sys.stderr", None), \
-                    mock.patch("nekopull._default_log_path", return_value=log_path), \
-                    mock.patch("nekopull.secret_store_available", return_value=False), \
-                    mock.patch("nekopull._run_once", side_effect=OSError("disk full")):
+            with mock.patch("nekopull.cli.sys.stderr", None), \
+                    mock.patch("nekopull.constants._default_log_path", return_value=log_path), \
+                    mock.patch("nekopull.secrets.secret_store_available", return_value=False), \
+                    mock.patch("nekopull.commands.run._run_once", side_effect=OSError("disk full")):
                 code = nekopull.main(["--config", str(cfg_path), "run"])
             self.assertEqual(code, 2)
             content = log_path.read_text(encoding="utf-8")
@@ -285,13 +295,21 @@ class CliTest(unittest.TestCase):
 
         edit_help = " ".join(plain_help(subparsers.choices["edit"]).split())
         self.assertIn("private-magnet also accepted", edit_help)
-        for key in nekopull._SHOW_EDITABLE_KEYS:
+        for key in nekopull_constants._SHOW_EDITABLE_KEYS:
             self.assertIn(key, edit_help)
 
         lookup_help = " ".join(plain_help(subparsers.choices["lookup"]).split())
         self.assertIn(">= 1", lookup_help)
         self.assertIn("--group NAME", lookup_help)
         self.assertNotIn("--groups", lookup_help)
+
+        list_help = " ".join(plain_help(subparsers.choices["list"]).split())
+        self.assertIn("MEDIA_ID", list_help)
+        self.assertNotIn("--episodes", list_help)
+
+        run_help = " ".join(plain_help(subparsers.choices["run"]).split())
+        self.assertIn("MEDIA_ID", run_help)
+        self.assertNotIn("--show", run_help)
 
         completion_help = " ".join(plain_help(subparsers.choices["completion"]).split())
         self.assertIn("target shell (bash, zsh, or powershell)", completion_help)
@@ -307,13 +325,15 @@ class CompletionTest(unittest.TestCase):
             for option in action.option_strings
             if option not in {"-h", "--help"}
         }
-        self.assertEqual(global_opts, set(nekopull._COMPLETIONS["global"]))
+        self.assertEqual(global_opts, set(nekopull_completions._COMPLETIONS["global"]))
         subparsers = next(
             action
             for action in parser._actions
             if isinstance(action, argparse._SubParsersAction)
         )
-        self.assertEqual(set(subparsers.choices), set(nekopull._COMPLETIONS["commands"]))
+        self.assertEqual(
+            set(subparsers.choices), set(nekopull_completions._COMPLETIONS["commands"])
+        )
         for name, sub in subparsers.choices.items():
             offered = {
                 option
@@ -321,7 +341,7 @@ class CompletionTest(unittest.TestCase):
                 for option in action.option_strings
                 if option not in {"-h", "--help"}
             }
-            self.assertEqual(offered, set(nekopull._COMPLETIONS["commands"][name]))
+            self.assertEqual(offered, set(nekopull_completions._COMPLETIONS["commands"][name]))
 
     def test_completion_scripts_are_printed(self):
         for shell, marker in (
@@ -335,26 +355,32 @@ class CompletionTest(unittest.TestCase):
             self.assertEqual(code, 0)
             text = buffer.getvalue()
             self.assertIn(marker, text)
-            for name in nekopull._COMPLETIONS["commands"]:
+            for name in nekopull_completions._COMPLETIONS["commands"]:
                 self.assertIn(name, text)
 
     def test_powershell_completion_script(self):
-        script = nekopull._powershell_completion()
-        self.assertIn("Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe')", script)
+        script = nekopull_completions._powershell_completion()
+        self.assertIn(
+            "Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe')", script
+        )
         self.assertIn("CompleteFilename", script)
-        self.assertIn("--episodes", script)
+        self.assertIn("Invoke-NekopullList @($show)", script)
         self.assertIn("'30m', '1h', '6h', '1d'", script)
         self.assertIn("nekopull --config $cfg list", script)
         self.assertNotIn("??", script)
         self.assertNotIn("&&", script)
         self.assertNotIn("||", script)
-        for sh_script in (nekopull._bash_completion(), nekopull._zsh_completion(), script):
+        for sh_script in (
+            nekopull_completions._bash_completion(),
+            nekopull_completions._zsh_completion(),
+            script,
+        ):
             self.assertIn("powershell", sh_script)
 
     def test_completion_scripts_include_resolutions_levels_languages_and_all_guard(self):
-        bash_script = nekopull._bash_completion()
-        zsh_script = nekopull._zsh_completion()
-        pwsh_script = nekopull._powershell_completion()
+        bash_script = nekopull_completions._bash_completion()
+        zsh_script = nekopull_completions._zsh_completion()
+        pwsh_script = nekopull_completions._powershell_completion()
 
         for res in ("2160p", "1440p", "1080p", "720p", "576p", "480p"):
             self.assertIn(res, bash_script)
@@ -380,10 +406,12 @@ class CompletionTest(unittest.TestCase):
         self.assertEqual(zsh_script.count("< <(_nekopull_list)"), 1)
 
     def test_completions_list_titles_for_the_menu(self):
-        bash_script = nekopull._bash_completion()
-        zsh_script = nekopull._zsh_completion()
+        bash_script = nekopull_completions._bash_completion()
+        zsh_script = nekopull_completions._zsh_completion()
         self.assertNotIn("list --ids", bash_script)
         self.assertNotIn("list --ids", zsh_script)
+        self.assertNotIn("list --episodes", bash_script)
+        self.assertNotIn("list --episodes", zsh_script)
         self.assertIn("cut -f1", bash_script)
         self.assertIn("cut -f1", zsh_script)
         self.assertIn('"$prev" == "="', bash_script)  # bash splits --opt=value
@@ -404,11 +432,13 @@ class CompletionTest(unittest.TestCase):
         self.assertIn(r"title=${title//:/\\:}", zsh_script)
 
     def test_completion_equals_forms(self):
-        bash_script = nekopull._bash_completion()
-        zsh_script = nekopull._zsh_completion()
+        bash_script = nekopull_completions._bash_completion()
+        zsh_script = nekopull_completions._zsh_completion()
         self.assertIn('printf \'%s\\n\' "${COMP_WORDS[i+2]}"', bash_script)
-        self.assertIn('if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi', bash_script)
-        self.assertIn("local prefix=${cur%%=*}", zsh_script)
+        self.assertIn(
+            'if [[ "${COMP_WORDS[i+1]}" == "=" ]]; then (( i += 3 )); else (( i += 2 )); fi',
+            bash_script,
+        )
         self.assertIn("compset -P '*='", zsh_script)
         self.assertIn("[[ -z $title || $title == $id ]]", zsh_script)
         self.assertIn("while IFS=$'\\t' read -r id title _; do", zsh_script)
@@ -419,7 +449,7 @@ class CompletionTest(unittest.TestCase):
     )
     def test_bash_completion_live(self):
         bash_bin = shutil.which("bash")
-        script = nekopull._bash_completion()
+        script = nekopull_completions._bash_completion()
         repo_root = Path(__file__).resolve().parents[1]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,7 +491,7 @@ class CompletionTest(unittest.TestCase):
             shim_dir.mkdir()
             shim = shim_dir / "nekopull"
             shim.write_text(
-                f'#!/bin/sh\nexec "{sys.executable}" "{repo_root / "nekopull.py"}" "$@"\n',
+                f'#!/bin/sh\nPYTHONPATH={json.dumps(str(repo_root))} exec "{sys.executable}" -m nekopull "$@"\n',
                 encoding="utf-8",
             )
             shim.chmod(0o755)
@@ -492,7 +522,10 @@ run_case edit_all_pos 3 nekopull edit --all ""
 run_case edit_all_flag 3 nekopull edit --all "--"
 run_case edit_unset_eq 4 nekopull edit s1 --unset "="
 run_case edit_unset_csv 3 nekopull edit s1 --unset=levels,p
-run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --show "="
+run_case cfg_eq_run 3 nekopull --config={json.dumps(str(custom_cfg))} run ""
+run_case list_first 2 nekopull list ""
+run_case list_second 3 nekopull list s1 ""
+run_case comp_third 4 nekopull completion bash extra ""
 run_case forget_ep 4 nekopull forget s1 --episode ""
 """
             env = dict(os.environ)
@@ -537,7 +570,10 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
             self.assertIn("levels", sections["edit_unset_eq"])
             self.assertIn("private_magnet", sections["edit_unset_eq"])
             self.assertIn("--unset=levels,private_magnet", sections["edit_unset_csv"])
-            self.assertEqual(sections["cfg_eq_show"], ["s1", "s2"])
+            self.assertEqual(sections["cfg_eq_run"], ["s1", "s2"])
+            self.assertEqual(sections["list_first"], ["s1", "s2"])
+            self.assertEqual(sections["list_second"], [])
+            self.assertEqual(sections["comp_third"], [])
             self.assertEqual(sections["forget_ep"], ["S03E09", "S04E01-E02"])
 
     @unittest.skipUnless(
@@ -546,7 +582,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
     )
     def test_zsh_completion_live(self):
         zsh_bin = shutil.which("zsh")
-        script = nekopull._zsh_completion()
+        script = nekopull_completions._zsh_completion()
         repo_root = Path(__file__).resolve().parents[1]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -590,7 +626,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
             shim.write_text(
                 "#!/bin/sh\n"
                 f'if printf "%s " "$@" | grep -q "list"; then echo call >> {json.dumps(str(counter_file))}; fi\n'
-                f'exec "{sys.executable}" "{repo_root / "nekopull.py"}" "$@"\n',
+                f'PYTHONPATH={json.dumps(str(repo_root))} exec "{sys.executable}" -m nekopull "$@"\n',
                 encoding="utf-8",
             )
             shim.chmod(0o755)
@@ -724,6 +760,18 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
                 self.assertIn("S03E09", ep_out)
                 self.assertIn("S04E01-E02", ep_out)
                 self.assertNotIn("Part 1", ep_out)
+
+                list_out = run_zsh_case("nekopull list ", 10)
+                self.assertIn("s1", list_out)
+                self.assertIn("Show One", list_out)
+
+                list_second_out = run_zsh_case("nekopull list s1 ", 11)
+                self.assertNotIn("Show One", list_second_out)
+                self.assertNotIn("Show Two", list_second_out)
+
+                run_out = run_zsh_case("nekopull run --dry-run ", 12)
+                self.assertIn("s1", run_out)
+                self.assertIn("s2", run_out)
             finally:
                 try:
                     os.write(master_fd, b"\x15exit\n")
@@ -748,7 +796,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
         ]
         if not candidates:
             self.skipTest("pwsh/powershell not installed")
-        script = nekopull._powershell_completion()
+        script = nekopull_completions._powershell_completion()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             ps1_path = tmp_path / "nekopull.ps1"
@@ -783,13 +831,13 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
             if sys.platform == "win32":
                 shim = shim_dir / "nekopull.cmd"
                 shim.write_text(
-                    f'@echo off\n"{sys.executable}" "{Path(repo_root) / "nekopull.py"}" %*\n',
+                    f'@echo off\nset PYTHONPATH={repo_root}\n"{sys.executable}" -m nekopull %*\n',
                     encoding="utf-8",
                 )
             else:
                 shim = shim_dir / "nekopull"
                 shim.write_text(
-                    f'#!/bin/sh\nexec "{sys.executable}" "{Path(repo_root) / "nekopull.py"}" "$@"\n',
+                    f'#!/bin/sh\nPYTHONPATH={json.dumps(repo_root)} exec "{sys.executable}" -m nekopull "$@"\n',
                     encoding="utf-8",
                 )
                 shim.chmod(0o755)
@@ -813,7 +861,10 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
                 "    'nekopull daemon --interval=1',\n"
                 "    'nekopull completion ',\n"
                 "    'nekopull completion powershell ',\n"
-                f"    'nekopull --config {cfg_quoted} run --show ',\n"
+                "    'nekopull completion powershell extra ',\n"
+                f"    'nekopull --config {cfg_quoted} run ',\n"
+                f"    'nekopull --config {cfg_quoted} list ',\n"
+                f"    'nekopull --config {cfg_quoted} list s1 ',\n"
                 f"    'nekopull --config {cfg_quoted} forget s1 --episode ',\n"
                 f"    'nekopull --config={cfg_quoted} forget s1 --episode=S03',\n"
                 "    'nekopull edit s1 --unset ',\n"
@@ -880,7 +931,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
                     # (PowerShell/PowerShell#2912).
                     for flag in ("--config", "--log-file", "--log-backups", "--verbose", "-v", "--version"):
                         self.assertIn(flag, data["nekopull -"]["texts"])
-                    self.assertEqual(data["nekopull run --"]["texts"], ["--dry-run", "--show"])
+                    self.assertEqual(data["nekopull run --"]["texts"], ["--dry-run"])
                     self.assertEqual(
                         data["nekopull daemon --interval=1"]["texts"],
                         ["--interval=1h", "--interval=1d"],
@@ -893,11 +944,20 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
                 )
                 for shell_name in ("bash", "zsh", "powershell"):
                     self.assertNotIn(shell_name, data["nekopull completion powershell "]["texts"])
-                show_case = f"nekopull --config {cfg_quoted} run --show "
-                self.assertEqual(data[show_case]["texts"], ["s1", "s2"])
+                    self.assertNotIn(shell_name, data["nekopull completion powershell extra "]["texts"])
+                run_case = f"nekopull --config {cfg_quoted} run "
+                self.assertEqual(data[run_case]["texts"], ["s1", "s2"])
                 self.assertEqual(
-                    data[show_case]["labels"], ["s1 -- Canonical One", "s2 -- Show Two"]
+                    data[run_case]["labels"], ["s1 -- Canonical One", "s2 -- Show Two"]
                 )
+                list_case = f"nekopull --config {cfg_quoted} list "
+                self.assertEqual(data[list_case]["texts"], ["s1", "s2"])
+                self.assertEqual(
+                    data[list_case]["labels"], ["s1 -- Canonical One", "s2 -- Show Two"]
+                )
+                list_second_case = f"nekopull --config {cfg_quoted} list s1 "
+                self.assertNotIn("s1", data[list_second_case]["texts"])
+                self.assertNotIn("s2", data[list_second_case]["texts"])
                 ep_case = f"nekopull --config {cfg_quoted} forget s1 --episode "
                 self.assertEqual(data[ep_case]["texts"], ["S03E09", "S04E01-E02"])
                 self.assertIn("title", data["nekopull edit s1 --unset "]["texts"])

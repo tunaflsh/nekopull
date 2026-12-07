@@ -1,0 +1,375 @@
+"""`lookup` command and media/group/episode detail formatting."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+
+from .. import api, parsing, terminal
+from ..constants import GROUPS_URL, LOG, WEB_SEARCH_URL, _VIDEO_TYPE_BY_INDEX
+from ..models import ConfigError, NekobtError
+
+
+def _format_group_langs(langs: dict) -> str:
+    parts: list[str] = []
+    for key in ("fsub", "sub"):
+        codes = [str(code) for code in (langs.get(key) or []) if code]
+        if not codes:
+            continue
+        shown = ", ".join(codes[:4])
+        if len(codes) > 4:
+            shown += f" (+{len(codes) - 4})"
+        parts.append(f"{key}: {shown}")
+    return "; ".join(parts)
+
+
+def _episode_search_url(
+    media_id: str,
+    episode_ids: list[str],
+    *,
+    group_id: str = "",
+    match_any: bool = False,
+) -> str:
+    if not media_id or not episode_ids:
+        return ""
+    params: list[tuple[str, str]] = [("media_id", media_id)]
+    if group_id:
+        params.append(("group_id", group_id))
+    params.append(("episode_ids", ",".join(episode_ids)))
+    if match_any:
+        params.append(("episode_match_any", "true"))
+    return f"{WEB_SEARCH_URL}?{urllib.parse.urlencode(params, safe=',')}"
+
+
+def _match_media_groups(info: dict, query: str) -> list[dict]:
+    needle = query.strip().lower()
+    if not needle:
+        return []
+    matched: list[dict] = []
+    for entry in info.get("groups") or []:
+        candidates = (
+            entry.get("name"),
+            entry.get("display_name"),
+            entry.get("tag"),
+            entry.get("display_tag"),
+            str(entry.get("id") or ""),
+        )
+        if any(isinstance(val, str) and val.strip().lower() == needle for val in candidates):
+            matched.append(entry)
+    return matched
+
+
+def _group_episode_status(ep_meta: dict) -> str:
+    level = ep_meta.get("level")
+    vtype = _VIDEO_TYPE_BY_INDEX.get(ep_meta.get("video_type"))
+    parts: list[str] = []
+    if isinstance(level, int):
+        parts.append(f"L{level}")
+    if vtype:
+        parts.append(vtype)
+    if ep_meta.get("mtl"):
+        parts.append("mtl")
+    return " ".join(parts) or "available"
+
+
+def _episode_group_counts(info: dict) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for entry in info.get("groups") or []:
+        for ep_id in entry.get("episodes") or {}:
+            key = str(ep_id)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _format_detailed_episodes(
+    ordered: list[dict],
+    statuses: list[str],
+    media_id: str,
+    *,
+    group_id: str = "",
+    links: bool = False,
+) -> None:
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    for ep, status in zip(ordered, statuses, strict=True):
+        season = int(ep.get("season") or 0)
+        number = int(ep.get("episode") or 0)
+        ep_tag = f"S{season:02d}E{number:02d}"
+        air = parsing._parse_air(ep.get("airDateUtc"))
+        date_str = air.strftime("%Y-%m-%d") if air else "TBA"
+        ep_id = str(ep["id"]) if ep.get("id") is not None else ""
+        abs_num = ep.get("absolute")
+        abs_str = f"#{abs_num}" if abs_num else ""
+        title = terminal._sanitize_inline(str(ep.get("title") or ""))
+        url = _episode_search_url(media_id, [ep_id], group_id=group_id) if ep_id else ""
+        rows.append((ep_tag, abs_str, date_str, status, title, url))
+    ep_w = max(len(r[0]) for r in rows)
+    has_abs = any(r[1] for r in rows)
+    abs_w = max(5, max(len(r[1]) for r in rows)) if has_abs else 0
+    status_w = max(11, max(len(r[3]) for r in rows))
+    for ep_tag, abs_str, date_str, status, title, url in rows:
+        abs_col = f"  {abs_str:<{abs_w}}" if has_abs else ""
+        if title:
+            row_text = f"{ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status:<{status_w}}  {title}"
+        else:
+            row_text = f"{ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status}"
+        print(f"  {terminal._terminal_link(row_text, url, enabled=links)}")
+
+
+def _print_media_episodes(
+    info: dict,
+    *,
+    detailed: bool,
+    group_filter: str | None = None,
+    links: bool = False,
+) -> None:
+    episodes = list(info.get("episodes") or [])
+    media_id = str(info.get("id") or "")
+    ordered = sorted(
+        episodes,
+        key=lambda ep: (
+            int(ep.get("season") or 0) == 0,
+            int(ep.get("season") or 0),
+            int(ep.get("episode") or 0),
+        ),
+    )
+    if group_filter is not None:
+        matched = _match_media_groups(info, group_filter)
+        header_name = (
+            str(matched[0].get("name") or matched[0].get("display_name") or group_filter.strip())
+            if len(matched) == 1
+            else group_filter.strip()
+        )
+        print(f"episodes ({header_name}):")
+        if not matched or not episodes:
+            print("  (none)")
+            return
+        group_id = str(matched[0].get("id") or "") if len(matched) == 1 else ""
+        ep_meta_by_id: dict[str, dict] = {}
+        for group_entry in matched:
+            for ep_id, meta in (group_entry.get("episodes") or {}).items():
+                key = str(ep_id)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                existing = ep_meta_by_id.get(key)
+                if existing is None:
+                    ep_meta_by_id[key] = meta_dict
+                else:
+                    new_lvl = meta_dict.get("level")
+                    old_lvl = existing.get("level")
+                    if isinstance(new_lvl, int) and (
+                        not isinstance(old_lvl, int) or new_lvl > old_lvl
+                    ):
+                        ep_meta_by_id[key] = meta_dict
+        filtered = [
+            ep
+            for ep in ordered
+            if ep.get("id") is not None and str(ep.get("id")) in ep_meta_by_id
+        ]
+        if not filtered:
+            print("  (none)")
+            return
+        statuses = [
+            _group_episode_status(ep_meta_by_id[str(ep["id"])])
+            for ep in filtered
+        ]
+        _format_detailed_episodes(
+            filtered, statuses, media_id, group_id=group_id, links=links
+        )
+        return
+
+    print("episodes:")
+    if not episodes:
+        print("  (none)")
+        return
+    counts = _episode_group_counts(info)
+    now = datetime.now(timezone.utc)
+    if detailed:
+        statuses = []
+        for ep in ordered:
+            ep_id = str(ep["id"]) if ep.get("id") is not None else ""
+            count = counts.get(ep_id, 0) if ep_id else 0
+            if count > 0:
+                status = f"{count} {'group' if count == 1 else 'groups'}"
+            elif parsing._aired(ep, now):
+                status = "no releases"
+            else:
+                status = "unaired"
+            statuses.append(status)
+        _format_detailed_episodes(ordered, statuses, media_id, links=links)
+        return
+
+    by_season: dict[int, list[dict]] = {}
+    for ep in ordered:
+        by_season.setdefault(int(ep.get("season") or 0), []).append(ep)
+    summary_rows: list[tuple[str, str, int, int, int, list[str]]] = []
+    for season in sorted(by_season, key=lambda s: (s == 0, s)):
+        items = by_season[season]
+        nums = [int(ep.get("episode") or 0) for ep in items]
+        lo, hi = min(nums), max(nums)
+        span = f"E{lo:02d}" if lo == hi else f"E{lo:02d}-E{hi:02d}"
+        aired_n = sum(1 for ep in items if parsing._aired(ep, now))
+        avail_n = sum(
+            1
+            for ep in items
+            if ep.get("id") is not None and counts.get(str(ep.get("id")), 0) > 0
+        )
+        ep_ids = [str(ep["id"]) for ep in items if ep.get("id") is not None and str(ep["id"])]
+        summary_rows.append((f"S{season:02d}", span, aired_n, len(items), avail_n, ep_ids))
+    season_w = max(3, max(len(r[0]) for r in summary_rows))
+    span_w = max(9, max(len(r[1]) for r in summary_rows))
+    for season_str, span, aired_n, total_n, avail_n, ep_ids in summary_rows:
+        row_text = (
+            f"{season_str:<{season_w}}  {span:<{span_w}}"
+            f"  ({aired_n}/{total_n} aired, {avail_n} available)"
+        )
+        url = _episode_search_url(media_id, ep_ids, match_any=len(ep_ids) > 1)
+        print(f"  {terminal._terminal_link(row_text, url, enabled=links)}")
+
+
+def _print_media_groups(info: dict, *, links: bool = False) -> None:
+    raw_groups = list(info.get("groups") or [])
+    print("groups:")
+    if not raw_groups:
+        print("  (none)")
+        return
+    rows: list[tuple[int, int, str, str, str, str]] = []
+    for g in raw_groups:
+        raw_name = str(g.get("name") or g.get("display_name") or "?")
+        name = terminal._sanitize_inline(raw_name) or "?"
+        group_id = str(g.get("id") or "")
+        level = g.get("max_level")
+        level_num = level if isinstance(level, int) else -1
+        level_str = f"L{level}" if isinstance(level, int) else "L?"
+        ep_count = len(g.get("episodes") or {})
+        langs_str = _format_group_langs(g.get("langs") or {})
+        rows.append((level_num, ep_count, name, group_id, level_str, langs_str))
+    rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
+    name_w = max(terminal.display_width(r[2]) for r in rows)
+    ep_w = max(3, max(len(str(r[1])) for r in rows))
+    for _, ep_count, name, group_id, level_str, langs_str in rows:
+        url = f"{GROUPS_URL}/{urllib.parse.quote(group_id)}" if group_id else ""
+        pad = terminal._pad_right(name, name_w)
+        extra = f"  {langs_str}" if langs_str else ""
+        print(
+            f"  {terminal._terminal_link(name, url, enabled=links)}{pad}"
+            f"  {level_str}  {ep_count:>{ep_w}} ep{extra}"
+        )
+
+
+def _print_media_details(
+    info: dict,
+    *,
+    show_episodes: bool,
+    show_groups: bool,
+    detailed_episodes: bool,
+    group_filter: str | None = None,
+    links: bool = False,
+) -> None:
+    if show_episodes:
+        _print_media_episodes(
+            info,
+            detailed=detailed_episodes,
+            group_filter=group_filter,
+            links=links,
+        )
+    if show_groups:
+        _print_media_groups(info, links=links)
+
+
+def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
+    raw_group = getattr(options, "group", None)
+    group_filter = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else None
+    show_episodes = getattr(options, "episodes", False)
+    links = terminal._supports_hyperlinks()
+    raw_query = options.query
+    query_text = " ".join(raw_query) if isinstance(raw_query, (list, tuple)) else str(raw_query)
+    query = query_text.strip()
+    if not query:
+        raise ConfigError("lookup query must not be empty")
+    if parsing._MEDIA_ID_RE.match(query):
+        try:
+            info = api.media_info(apikey, query.lower())
+        except NekobtError:
+            info = None
+        if info:
+            if group_filter is not None:
+                if not _match_media_groups(info, group_filter):
+                    target = info.get("id") or query.lower()
+                    print(
+                        f"no release group matched {group_filter!r} for {target}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(
+                    terminal._format_media_line(
+                        info.get("id"), info.get("year"), str(info.get("title") or ""), links=links
+                    )
+                )
+                _print_media_details(
+                    info,
+                    show_episodes=True,
+                    show_groups=False,
+                    detailed_episodes=True,
+                    group_filter=group_filter,
+                    links=links,
+                )
+                return 0
+            print(
+                terminal._format_media_line(
+                    info.get("id"), info.get("year"), str(info.get("title") or ""), links=links
+                )
+            )
+            _print_media_details(
+                info,
+                show_episodes=True,
+                show_groups=not show_episodes,
+                detailed_episodes=show_episodes,
+                links=links,
+            )
+            return 0
+
+    results = api.lookup_media(query, limit=options.limit)
+    if not results:
+        print(f"no media matched {query!r}", file=sys.stderr)
+        return 1
+    id_width = max(
+        8,
+        *(
+            terminal.display_width(str(result.get("id") or "?"))
+            for result in results
+        ),
+    )
+    want_details = show_episodes or group_filter is not None
+    for index, result in enumerate(results):
+        if index and want_details:
+            print()
+        print(
+            terminal._format_media_line(
+                result.get("id"),
+                result.get("year"),
+                str(result.get("title") or ""),
+                links=links,
+                id_width=id_width,
+            )
+        )
+        if want_details:
+            mid = str(result.get("id") or "")
+            if not mid:
+                continue
+            try:
+                info = api.media_info(apikey, mid)
+            except NekobtError as exc:
+                LOG.warning("%s: %s", mid, exc)
+                continue
+            if info:
+                _print_media_details(
+                    info,
+                    show_episodes=True,
+                    show_groups=False,
+                    detailed_episodes=(group_filter is not None)
+                    or (show_episodes and len(results) == 1),
+                    group_filter=group_filter,
+                    links=links,
+                )
+    return 0

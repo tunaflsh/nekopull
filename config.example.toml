@@ -45,5 +45,5 @@ title = "Dusk Beyond the End of the World"
 media_id = "s4147"
 title = "Fire Force"
 levels = [0, 1]
-begin = "S03E07"         # per show only: S03, 3x07, or an absolute number like 55
+begin = "S03E07"         # per show only: S03, S03E07, or an absolute number like 55
 # subdir = "Fire Force"  # true (show title), false (base dir), or custom folder name

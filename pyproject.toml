@@ -20,5 +20,5 @@ classifiers = [
 [project.scripts]
 nekopull = "nekopull:main"
 
-[tool.setuptools]
-py-modules = ["nekopull"]
+[tool.setuptools.packages.find]
+include = ["nekopull*"]

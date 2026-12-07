@@ -281,17 +281,15 @@ back in the file and `run`/`verify` will store it again.
 
 | command | what it does |
 | --- | --- |
-| `nekopull run` | poll every show once, add new episodes |
-| `nekopull run --dry-run` | report only, add nothing (does not create `state.db` if missing) |
-| `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
+| `nekopull run [MEDIA_ID ...]` | poll all configured shows once, or only the listed show(s) (`--dry-run` reports without adding anything or creating `state.db`) |
 | `nekopull daemon` | poll continuously and watch `config.toml` (`--interval VALUE`, `--dry-run`; idles with 0 shows) |
 | `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, `>= 1`, default `10`), or pass a media id / `--group NAME` / `--episodes` for release groups and clickable episodes |
-| `nekopull list` | show configured shows, one per line: `media_id`, clickable title on TTY, overrides (comma-separated lists, lowercase booleans, `S03` for season-only `begin`) |
-| `nekopull list --episodes MEDIA_ID` | print recorded episodes and packs for one show as `<label>\t<title>` lines (with clickable torrent links on TTY) |
-| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
+| `nekopull list` | show configured shows, aligned on TTY (with clickable titles) and tab-separated when piped: `media_id`, title, overrides |
+| `nekopull list MEDIA_ID` | print recorded episodes and packs for one show, aligned on TTY (with clickable torrent links) and tab-separated when piped |
+| `nekopull add MEDIA_ID ... [OPTIONS]` | add `[[show]]` entry/entries (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
 | `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--fetch-title` or `--all --fetch-title` looks up `title` from nekoBT; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
-| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers matching torrents again (`--episode SPEC` matches exact specs like `S03E09`, `S04E01-E16`, or `S04` from `list --episodes`, repeatable; `--dry-run`) |
+| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers matching torrents again (`--episode SPEC` matches exact specs like `S03E09`, `S04E01-E16`, or `S04` from `list MEDIA_ID`, repeatable; `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT, and the client (works with 0 shows) |
 | `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
 
@@ -302,7 +300,7 @@ back in the file and `run`/`verify` will store it again.
 a forgotten episode or pack comes back as `(duplicate)` unless you remove it
 there too. Forgetting a whole show or a matched release clears the show's
 last-poll time so the next run reads the catalogue again; `--episode SPEC`
-matches exact grabbed releases from `list --episodes`, so forgetting an
+matches exact grabbed releases from `list MEDIA_ID`, so forgetting an
 episode inside a pack is a no-op unless you name the pack's own spec (e.g.
 `S04E01-E16`).
 
@@ -338,7 +336,7 @@ Add-Content $PROFILE 'nekopull completion powershell | Out-String | Invoke-Expre
 
 Completions cover subcommands, options, file paths (`--config`, `--log-file`),
 `completion` shells (`bash`, `zsh`, `powershell`), `daemon --interval`
-(`30m`/`1h`/`6h`/`1d`), configured show ids (`run --show`, `list --episodes`,
+(`30m`/`1h`/`6h`/`1d`), configured show ids (`run`, `list`,
 `remove`, `forget`, and `edit` unless `--all` is given), `forget --episode`
 (recorded episode and pack specs for the show named earlier on the line, in
 `--episode SPEC` and `--episode=SPEC` forms), and `add`/`edit` option values (`--levels` `0`–`3`,
