@@ -269,11 +269,13 @@ class CliTest(unittest.TestCase):
             for action in parser._actions
             if isinstance(action, argparse._SubParsersAction)
         )
-        top_help = parser.format_help()
+        # Python 3.14+ colorizes argparse help when stdout is a TTY (e.g. makepkg).
+        plain_help = lambda p: re.sub(r"\x1b\[[0-9;]*m", "", p.format_help())
+        top_help = plain_help(parser)
         self.assertIn("--config PATH", top_help)
         self.assertIn("--log-file PATH", top_help)
 
-        add_help = " ".join(subparsers.choices["add"].format_help().split())
+        add_help = " ".join(plain_help(subparsers.choices["add"]).split())
         self.assertIn("original translation", add_help)
         self.assertNotIn("AI/OCR TL", add_help)
         self.assertIn("priority order, not a filter", add_help)
@@ -281,15 +283,15 @@ class CliTest(unittest.TestCase):
         self.assertIn("must all be present", add_help)
         self.assertIn("matching any", add_help)
 
-        edit_help = " ".join(subparsers.choices["edit"].format_help().split())
+        edit_help = " ".join(plain_help(subparsers.choices["edit"]).split())
         self.assertIn("private-magnet also accepted", edit_help)
         for key in nekopull._SHOW_EDITABLE_KEYS:
             self.assertIn(key, edit_help)
 
-        lookup_help = " ".join(subparsers.choices["lookup"].format_help().split())
+        lookup_help = " ".join(plain_help(subparsers.choices["lookup"]).split())
         self.assertIn(">= 1", lookup_help)
 
-        completion_help = " ".join(subparsers.choices["completion"].format_help().split())
+        completion_help = " ".join(plain_help(subparsers.choices["completion"]).split())
         self.assertIn("target shell (bash, zsh, or powershell)", completion_help)
 
 
