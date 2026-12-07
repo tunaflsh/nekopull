@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-__version__ = "0.5.1"
+__version__ = "1.0.0"
 
 LOG = logging.getLogger("nekopull")
 
