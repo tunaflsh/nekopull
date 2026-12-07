@@ -611,8 +611,11 @@ class CommandsTest(unittest.TestCase):
             self.assertEqual(dup_buf.getvalue().count("forgot s1 S02E03"), 1)
             self.assertNotIn("s1 S02E03: no recorded grab", dup_buf.getvalue())
             self.assertIn("s99 S02E03: no recorded grab (not in the config)", dup_buf.getvalue())
-            with self.assertRaises(ConfigError):
-                nekopull.command_forget(cfg, SimpleNamespace(shows=["   "], episode=None, dry_run=False))
+            with mock.patch("nekopull.commands.inspect.State", side_effect=AssertionError("state opened")):
+                with self.assertRaises(ConfigError):
+                    nekopull.command_forget(
+                        cfg, SimpleNamespace(shows=["   "], episode=None, dry_run=False)
+                    )
 
     def test_select_shows_by_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -132,16 +132,20 @@ class State:
         path.parent.mkdir(parents=True, exist_ok=True)
         creating = not path.exists()
         self._connection = sqlite3.connect(path)
-        self._connection.executescript(_SCHEMA)
-        if not self._has_url_column():
+        try:
+            self._connection.executescript(_SCHEMA)
+            if not self._has_url_column():
+                self._connection.execute(
+                    "ALTER TABLE grabbed ADD COLUMN url TEXT NOT NULL DEFAULT ''"
+                )
             self._connection.execute(
-                "ALTER TABLE grabbed ADD COLUMN url TEXT NOT NULL DEFAULT ''"
+                "INSERT OR IGNORE INTO grabbed_episodes (media_id, season, episode, infohash)"
+                " SELECT media_id, season, episode, infohash FROM grabbed WHERE episode > 0"
             )
-        self._connection.execute(
-            "INSERT OR IGNORE INTO grabbed_episodes (media_id, season, episode, infohash)"
-            " SELECT media_id, season, episode, infohash FROM grabbed WHERE episode > 0"
-        )
-        self._connection.commit()
+            self._connection.commit()
+        except Exception:
+            self._connection.close()
+            raise
         if creating:
             LOG.info("creating state database at %s", path)
 

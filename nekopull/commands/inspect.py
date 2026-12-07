@@ -133,13 +133,6 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
             seen_specs.add(spec)
             parsed_specs.append((spec, single_pair))
     by_lower = {show.media_id.lower(): show.media_id for show in config.shows}
-    verb = "would forget" if options.dry_run else "forgot"
-    poll_note = "last-poll time would be cleared" if options.dry_run else "last-poll time cleared"
-    state_ctx = (
-        contextlib.nullcontext(None)
-        if options.dry_run and not config.state_path.exists()
-        else State(config.state_path, readonly=options.dry_run)
-    )
     seen_lower: set[str] = set()
     targets: list[tuple[str, str | None]] = []
     for raw_id in options.shows:
@@ -151,7 +144,13 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
         canonical = by_lower.get(key)
         targets.append((media_id, canonical))
 
-    with state_ctx as state:
+    verb = "would forget" if options.dry_run else "forgot"
+    poll_note = "last-poll time would be cleared" if options.dry_run else "last-poll time cleared"
+    with (
+        contextlib.nullcontext(None)
+        if options.dry_run and not config.state_path.exists()
+        else State(config.state_path, readonly=options.dry_run)
+    ) as state:
         for media_id, canonical in targets:
             note = "" if canonical is not None else " (not in the config)"
             if parsed_specs:
