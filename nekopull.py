@@ -2277,11 +2277,18 @@ def select(
         state.covered_intervals(media_id) if (state is not None and media_id) else []
     )
     run_intervals: list[tuple[int, int, int]] = []
-    existing_specs = (
-        {spec for _ih, spec, *_ in state._grabbed_specs(media_id)}
+    grabbed_specs = (
+        state._grabbed_specs(media_id)
         if (state is not None and media_id)
-        else set()
+        else []
     )
+    state_seasons = {
+        season
+        for _ih, spec, season, episode, *_ in grabbed_specs
+        if episode == 0 and season > 0 and spec == f"S{season:02d}"
+    }
+    run_seasons: set[int] = set()
+    existing_specs = {spec for _ih, spec, *_ in grabbed_specs}
 
     pack_entries: list[
         tuple[tuple, Release, tuple[int, int, tuple[tuple[int, int], ...]], list[Release]]
@@ -2312,12 +2319,28 @@ def select(
             continue
         if covered:
             if any(
-                _intervals_contain(run_intervals, pair[0], pair[1])
-                or _intervals_contain(state_intervals, pair[0], pair[1])
-                for pair in covered
+                s in state_seasons
+                or s in run_seasons
+                or _intervals_contain(run_intervals, s, ep)
+                or _intervals_contain(state_intervals, s, ep)
+                for s, ep in covered
             ):
                 LOG.debug(
                     "%s: skipped %s (%d candidate(s)): covered episode already recorded",
+                    prefix,
+                    span,
+                    len(group),
+                )
+                continue
+        elif season > 0:
+            if (
+                season in state_seasons
+                or season in run_seasons
+                or any(s == season for s, _, _ in state_intervals)
+                or any(s == season for s, _, _ in run_intervals)
+            ):
+                LOG.debug(
+                    "%s: skipped %s (%d candidate(s)): season already recorded",
                     prefix,
                     span,
                     len(group),
@@ -2363,12 +2386,14 @@ def select(
             }
             covered_pairs.update(covered)
             run_intervals = _merge_intervals(covered_pairs)
+        elif season > 0:
+            run_seasons.add(season)
         else:
             existing_specs.add(span)
 
     for key in sorted(single_candidates):
         group = single_candidates[key]
-        if _intervals_contain(run_intervals, key[0], key[1]):
+        if key[0] in run_seasons or _intervals_contain(run_intervals, key[0], key[1]):
             LOG.debug(
                 "%s: skipped S%02dE%02d (%d candidate(s)): covered by selected pack",
                 prefix,
@@ -2377,7 +2402,7 @@ def select(
                 len(group),
             )
             continue
-        if _intervals_contain(state_intervals, key[0], key[1]):
+        if key[0] in state_seasons or _intervals_contain(state_intervals, key[0], key[1]):
             LOG.debug(
                 "%s: skipped S%02dE%02d (%d candidate(s)): episode already in state",
                 prefix,

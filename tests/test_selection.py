@@ -467,15 +467,8 @@ class SelectTest(unittest.TestCase):
                 picks = select(feed, settings, media_id="s824", state=state)
                 self.assertEqual([r.episode for r in picks], [17, 19, 20])
 
-                # Unmapped S04 pack does not collide with mapped S04E01-E16, only with another S04 unmapped pack
-                self.assertEqual(
-                    [r.infohash for r in select([unmapped_s4], settings, media_id="s824", state=state)],
-                    ["unmap4"],
-                )
-                state.record("s824", unmapped_s4)
+                # Any recorded episode or pack in season 4 blocks an incoming unmapped S04 pack
                 self.assertEqual(select([unmapped_s4], settings, media_id="s824", state=state), [])
-                self.assertEqual(state.forget("s824", "S04"), 1)
-                self.assertEqual(state.count("s824", "S04"), 0)
 
                 # Forgetting Part 1 re-opens E01..E16, while Part 2 in state stays untouched
                 state.forget("s824", "S04E18")
@@ -490,6 +483,57 @@ class SelectTest(unittest.TestCase):
                 self.assertEqual(state.covered_intervals("s824"), [(4, 17, 29)])
                 picks_after_forget = select([part1, part2], settings, media_id="s824", state=state)
                 self.assertEqual([r.infohash for r in picks_after_forget], ["p1hash"])
+
+    def test_unmapped_pack_covers_whole_season_both_directions(self):
+        settings = Defaults(resolutions=["1080p"], allow_batch=True)
+        unmapped_s4 = make_release(
+            season=4, episode=0, batch=True, infohash="u4a", title="S04 Pack A"
+        )
+        unmapped_s4_b = make_release(
+            season=4, episode=0, batch=True, infohash="u4b", title="S04 Pack B"
+        )
+        mapped_p1 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p1",
+            title="S04 Part 1",
+            covered_episodes=((4, 1), (4, 2)),
+        )
+        ep4_1 = make_release(season=4, episode=1, infohash="e41", title="S04E01")
+        ep5_1 = make_release(season=5, episode=1, infohash="e51", title="S05E01")
+        unmapped_s0 = make_release(
+            season=0, episode=0, batch=True, infohash="u0a", title="S00 Pack A"
+        )
+        unmapped_s0_b = make_release(
+            season=0, episode=0, batch=True, infohash="u0b", title="S00 Pack B"
+        )
+        ep1_1 = make_release(season=1, episode=1, infohash="e11", title="S01E01")
+
+        # Within the same run: unmapped S04 blocks mapped S04E01-E02 and single S04E01,
+        # while still allowing S05E01.
+        same_run = select([unmapped_s4, mapped_p1, ep4_1, ep5_1], settings)
+        self.assertEqual([r.infohash for r in same_run], ["u4a", "e51"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with State(Path(tmp) / "state.db") as state:
+                # Recorded unmapped S04 pack blocks S04 singles, S04 mapped packs, and other S04 packs
+                state.record("s824", unmapped_s4)
+                picks = select([unmapped_s4_b, mapped_p1, ep4_1, ep5_1], settings, media_id="s824", state=state)
+                self.assertEqual([r.infohash for r in picks], ["e51"])
+
+                # Forgetting S04 unblocks season 4
+                self.assertEqual(state.forget("s824", "S04"), 1)
+                self.assertEqual(state.count("s824", "S04"), 0)
+                self.assertEqual(
+                    [r.infohash for r in select([ep4_1], settings, media_id="s824", state=state)],
+                    ["e41"],
+                )
+
+                # Unmapped S00 pack only deduplicates against S00 and does not block S01E01
+                state.record("s824", unmapped_s0)
+                picks_s0 = select([unmapped_s0_b, ep1_1], settings, media_id="s824", state=state)
+                self.assertEqual([r.infohash for r in picks_s0], ["e11"])
 
 
 if __name__ == "__main__":
