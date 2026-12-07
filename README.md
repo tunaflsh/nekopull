@@ -17,7 +17,7 @@ blank for any level `0=official..3=fansub`, and no `[[show]]` entries yet);
 upgrades stop any running `nekopullw.exe` and keep your existing `config.toml`.
 Open a new terminal afterwards if `PATH` was updated.
 
-### From source (Python 3.11+, stdlib only)
+### From source (Python 3.11+)
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install .
@@ -271,8 +271,8 @@ Only `run` (not `--dry-run`), `verify`, and `daemon` resolve secrets.
 `run --dry-run`, `lookup`, `list`, `add`, `remove`, `edit`, `forget`, and
 `completion` work with a locked keyring; `lookup` and `completion` also work
 without a config file (`add` creates one if missing). Commands that rewrite
-`config.toml` (`add`, `remove`, `edit`, and credential migration) serialize clean
-TOML without preserving hand-written comments.
+`config.toml` (`add`, `remove`, `edit`, and credential migration) preserve
+hand-written comments and formatting.
 
 If the keyring is reset, nekopull names the missing entry — put a real value
 back in the file and `run`/`verify` will store it again.

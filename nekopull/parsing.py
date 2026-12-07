@@ -1,17 +1,67 @@
-"""Release title, episode, air-date, interval, and pack-spec parsing helpers."""
+"""Release model, site taxonomy tables, episode, and interval parsing helpers."""
 
 from __future__ import annotations
 
+import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .constants import (
-    LOG,
-    TORRENT_URL,
-    _CODEC_BY_INDEX,
-    _VIDEO_TYPE_BY_INDEX,
+LOG = logging.getLogger("nekopull")
+
+TORRENT_URL = "https://nekobt.to/torrents"
+
+# nekoBT's video codec ids, taken from the site's own enum (the frontend bundle
+# defines H264=1, H265=2, AV1=3, VP9=4, MPEG2=5, XVID=6, WMV=7, VC1=8,
+# Other=0). Probing ?video_codec=N only reveals the ids that have releases, so
+# it under-reports: XviD/WMV/VC1 exist but are unused. "other" has no useful
+# meaning here, so it is not accepted.
+_CODEC_IDS = {
+    "h264": 1,
+    "h265": 2,
+    "av1": 3,
+    "vp9": 4,
+    "mpeg2": 5,
+    "xvid": 6,
+    "wmv": 7,
+    "vc1": 8,
+}
+_CODEC_BY_INDEX = {index: name for name, index in _CODEC_IDS.items()}
+_CODECS = set(_CODEC_IDS)
+
+# The site's release-type enum ("video_type" in the API), also from the frontend
+# bundle. 10 is not used.
+_VIDEO_TYPES = {
+    "other": 0,
+    "vhs": 1,
+    "laserdisc": 2,
+    "tv_encode": 3,
+    "tv_raw": 4,
+    "dvd_raw": 5,
+    "dvd_encode": 6,
+    "web_mini": 7,
+    "web_encode": 8,
+    "web_dl": 9,
+    "bd_disc": 11,
+    "bd_mini": 12,
+    "bd_encode": 13,
+    "bd_remux": 14,
+    "hybrid": 15,
+    "dvd_disc": 16,
+}
+_VIDEO_TYPE_BY_INDEX = {index: name for name, index in _VIDEO_TYPES.items()}
+
+_RESOLUTIONS = ("2160p", "1440p", "1080p", "720p", "576p", "480p")
+
+# nekoBT's own language list, taken from the site's frontend bundle. Regional
+# variants are separate codes; a bare code matches its variants ("fr" accepts
+# "fr-fr"), but "en" does not accept "enm" (English (Weeb)).
+_LANGUAGES = frozenset(
+    """ja en enm af sq ar eu bn bs bg my yue ca kw hr cs da nl eo et fi fil gd gl
+    ka de el gu he hi hu is id ga it jv kn kk ko la lv lt mk ms ml mt zh mr mn
+    ne no fa pl pa ro ru sr si sk sl sv ta te th tr uk ur vi zxx zh-hans
+    zh-hant fr-fr fr-ca pt-pt pt-br es-es es-419""".split()
 )
-from .models import ConfigError, Release
 
 _TAGS = re.compile(r"\s*\{Tags:([^}]*)\}\s*$")
 _EP_SXXEYY = re.compile(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,3})(?:v(\d+))?(?![A-Za-z0-9])")
@@ -23,12 +73,40 @@ _RESOLUTION = re.compile(
 )
 _MEDIA_ID_RE = re.compile(r"^[sm]\d+$", re.IGNORECASE)
 
-_INTERVAL = re.compile(r"^\s*(\d+)\s*([smhd])\s*$")
-_INTERVAL_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
-_FORGET_SEASON_ONLY = re.compile(r"^S(\d+)$", re.IGNORECASE)
-_FORGET_RANGE = re.compile(r"^S(\d+)E(\d+)(?:-(?:S(\d+))?E?(\d+))?$", re.IGNORECASE)
-_FORGET_CONT = re.compile(r"^E(\d+)(?:-E?(\d+))?$", re.IGNORECASE)
+@dataclass(slots=True)
+class Release:
+    """A single release from a feed."""
+
+    title: str
+    magnet: str
+    infohash: str
+    size: int = 0
+    level: int | None = None
+    resolution: str | None = None
+    codec: str | None = None
+    video_type: str | None = None
+    group: str | None = None
+    groups: tuple[str, ...] = ()
+    season: int = 0
+    episode: int = 0
+    absolute: int | None = None
+    batch: bool = False
+    aired: bool = True
+    uploaded_at: int = 0
+    audio_lang: frozenset[str] = frozenset()
+    sub_lang: frozenset[str] = frozenset()
+    fsub_lang: frozenset[str] = frozenset()
+    hardsub: bool = False
+    mtl: bool = False
+    otl: bool = False
+    episode_source: str = ""
+    url: str = ""
+    covered_episodes: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def episode_key(self) -> tuple[int, int]:
+        return (self.season, self.episode)
 
 
 def _slug(name: str) -> str:
@@ -308,70 +386,3 @@ def release_from_item(
         url=url,
         covered_episodes=covered_episodes,
     )
-
-
-def _parse_interval(value: str) -> int:
-    match = _INTERVAL.match(str(value))
-    if not match:
-        raise ConfigError(f"interval must look like 30m, 1h or 1d (got {value!r})")
-    amount = int(match.group(1))
-    if amount <= 0:
-        raise ConfigError(f"interval must be greater than zero (got {value!r})")
-    return amount * _INTERVAL_SECONDS[match.group(2)]
-
-
-def _parse_forget_spec(spec: str) -> tuple[str, tuple[int, int] | None]:
-    text = str(spec).strip()
-    bad = ConfigError(
-        f"episode/pack spec must look like S03E09, S04E01-E16, or S04 (got {spec!r})"
-    )
-    if not text:
-        raise bad
-    season_only = _FORGET_SEASON_ONLY.fullmatch(text)
-    if season_only:
-        return f"S{int(season_only.group(1)):02d}", None
-
-    last_season: int | None = None
-    pairs: list[tuple[int, int]] = []
-    for raw_part in text.split(","):
-        part = raw_part.strip()
-        if not part:
-            raise bad
-        m_range = _FORGET_RANGE.fullmatch(part)
-        if m_range:
-            season = int(m_range.group(1))
-            start = int(m_range.group(2))
-            if start <= 0:
-                raise bad
-            if m_range.group(4) is not None:
-                if m_range.group(3) is not None and int(m_range.group(3)) != season:
-                    raise bad
-                end = int(m_range.group(4))
-                if end < start:
-                    raise bad
-                pairs.extend((season, ep) for ep in range(start, end + 1))
-            else:
-                pairs.append((season, start))
-            last_season = season
-            continue
-        m_cont = _FORGET_CONT.fullmatch(part)
-        if m_cont and last_season is not None:
-            start = int(m_cont.group(1))
-            end = int(m_cont.group(2)) if m_cont.group(2) is not None else start
-            if start <= 0 or end < start:
-                raise bad
-            pairs.extend((last_season, ep) for ep in range(start, end + 1))
-            continue
-        raise bad
-
-    canonical = _format_episode_span(pairs, 0)
-    unique = set(pairs)
-    single_pair = next(iter(unique)) if len(unique) == 1 else None
-    return canonical, single_pair
-
-
-def _normalize_state_spec(spec: str | tuple[int, int]) -> str:
-    if isinstance(spec, tuple):
-        season, episode = spec
-        return f"S{season:02d}" if episode == 0 else f"S{season:02d}E{episode:02d}"
-    return _parse_forget_spec(spec)[0]

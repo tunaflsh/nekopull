@@ -31,7 +31,7 @@ import nekopull  # noqa: E402
 from nekopull import (  # noqa: E402
     State,
     completions as nekopull_completions,
-    constants as nekopull_constants,
+    config as nekopull_config,
     load_config,
 )
 from tests.helpers import make_release, write_config  # noqa: E402
@@ -217,7 +217,7 @@ class CliTest(unittest.TestCase):
                     nekopull.LOG.info("poll cycle entry %d with enough text to rotate", idx)
                 return 0
 
-            with mock.patch("nekopull.constants.LOG_MAX_BYTES", 120), \
+            with mock.patch("nekopull.cli.LOG_MAX_BYTES", 120), \
                     mock.patch("nekopull.secrets.secret_store_available", return_value=False), \
                     mock.patch("nekopull.commands.run._run_once", side_effect=fake_run), \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -247,7 +247,7 @@ class CliTest(unittest.TestCase):
             log_path = Path(tmp) / "nekopull.log"
             missing_cfg = Path(tmp) / "missing.toml"
             with mock.patch("nekopull.cli.sys.stderr", None), \
-                    mock.patch("nekopull.constants._default_log_path", return_value=log_path):
+                    mock.patch("nekopull.cli._default_log_path", return_value=log_path):
                 code = nekopull.main(["--config", str(missing_cfg), "daemon"])
             self.assertEqual(code, 2)
             self.assertTrue(log_path.exists())
@@ -263,7 +263,7 @@ class CliTest(unittest.TestCase):
             log_path = Path(tmp) / "nekopull.log"
             cfg_path = write_config(tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\n')
             with mock.patch("nekopull.cli.sys.stderr", None), \
-                    mock.patch("nekopull.constants._default_log_path", return_value=log_path), \
+                    mock.patch("nekopull.cli._default_log_path", return_value=log_path), \
                     mock.patch("nekopull.secrets.secret_store_available", return_value=False), \
                     mock.patch("nekopull.commands.run._run_once", side_effect=OSError("disk full")):
                 code = nekopull.main(["--config", str(cfg_path), "run"])
@@ -295,7 +295,7 @@ class CliTest(unittest.TestCase):
 
         edit_help = " ".join(plain_help(subparsers.choices["edit"]).split())
         self.assertIn("private-magnet also accepted", edit_help)
-        for key in nekopull_constants._SHOW_EDITABLE_KEYS:
+        for key in nekopull_config._SHOW_EDITABLE_KEYS:
             self.assertIn(key, edit_help)
 
         lookup_help = " ".join(plain_help(subparsers.choices["lookup"]).split())

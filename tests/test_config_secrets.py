@@ -27,12 +27,9 @@ from nekopull import (  # noqa: E402
     ConfigError,
     Transmission,
     config as nekopull_config,
-    constants as nekopull_constants,
     load_config,
     make_client,
-    parsing as nekopull_parsing,
     secrets as nekopull_secrets,
-    toml_io as nekopull_toml_io,
 )
 from nekopull.commands import run as nekopull_run  # noqa: E402
 from tests.helpers import write_config  # noqa: E402
@@ -405,17 +402,17 @@ class ConfigTest(unittest.TestCase):
             "APPDATA": r"C:\Users\me\AppData\Roaming",
             "LOCALAPPDATA": r"C:\Users\me\AppData\Local",
         }
-        with mock.patch("nekopull.constants.sys.platform", "win32"), \
+        with mock.patch("nekopull.config.sys.platform", "win32"), \
                 mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                nekopull_constants._default_config_path(),
+                nekopull_config._default_config_path(),
                 Path(r"C:\Users\me\AppData\Roaming") / "nekopull/config.toml",
             )
             self.assertEqual(
-                nekopull_constants._default_state_path(),
+                nekopull_config._default_state_path(),
                 Path(r"C:\Users\me\AppData\Local") / "nekopull/state.db",
             )
-        with mock.patch("nekopull.constants.sys.platform", "win32"), mock.patch.dict(
+        with mock.patch("nekopull.config.sys.platform", "win32"), mock.patch.dict(
             os.environ,
             {
                 "USERPROFILE": str(Path.home()),
@@ -424,8 +421,8 @@ class ConfigTest(unittest.TestCase):
             },
             clear=True,
         ):
-            self.assertEqual(nekopull_constants._default_config_path(), Path.home() / "alt/cfg.toml")
-            self.assertEqual(nekopull_constants._default_state_path(), Path.home() / "alt/st.db")
+            self.assertEqual(nekopull_config._default_config_path(), Path.home() / "alt/cfg.toml")
+            self.assertEqual(nekopull_config._default_state_path(), Path.home() / "alt/st.db")
 
     def test_safe_subdir_name(self):
         self.assertEqual(nekopull_config._safe_subdir_name("Normal Title", "s1"), "Normal Title")
@@ -488,11 +485,11 @@ class ConfigTest(unittest.TestCase):
                 load_config(path, migrate=False)
 
     def test_interval_parsing(self):
-        self.assertEqual(nekopull_parsing._parse_interval("1d"), 86400)
-        self.assertEqual(nekopull_parsing._parse_interval("30m"), 1800)
-        self.assertEqual(nekopull_parsing._parse_interval("2h"), 7200)
+        self.assertEqual(nekopull_config._parse_interval("1d"), 86400)
+        self.assertEqual(nekopull_config._parse_interval("30m"), 1800)
+        self.assertEqual(nekopull_config._parse_interval("2h"), 7200)
         with self.assertRaises(ConfigError):
-            nekopull_parsing._parse_interval("daily")
+            nekopull_config._parse_interval("daily")
 
     def test_state_path_expands_tilde(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -550,7 +547,7 @@ class ConfigTest(unittest.TestCase):
     def test_zero_interval_rejected(self):
         for bad in ("0s", "0m", "0h", "0d"):
             with self.assertRaises(ConfigError):
-                nekopull_parsing._parse_interval(bad)
+                nekopull_config._parse_interval(bad)
 
     def test_load_config_rejects_wrong_toml_types(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -607,12 +604,8 @@ class ConfigTest(unittest.TestCase):
 
 
 class TomlAndAtomicWriteTest(unittest.TestCase):
-    def test_toml_string_escapes_del_and_round_trips(self):
+    def test_toml_dump_round_trips_special_strings(self):
         value = 'line1\n"quoted"\\slash\t\x7f日本語'
-        encoded = nekopull_toml_io._toml_string(value)
-        self.assertNotIn("\x7f", encoded)
-        self.assertIn(r"\u007f", encoded)
-
         raw = {
             "apikey": "k",
             "show": [
@@ -623,43 +616,76 @@ class TomlAndAtomicWriteTest(unittest.TestCase):
                 }
             ],
         }
-        dumped = nekopull_toml_io._dump_config_toml(raw)
-        self.assertNotIn("\x7f", dumped)
+        dumped = nekopull_config._dump_config_toml(raw)
         parsed = tomllib.loads(dumped)
         self.assertEqual(parsed, raw)
 
-    def test_toml_key_and_value_edge_cases(self):
-        self.assertEqual(nekopull_toml_io._toml_key("media_id-1"), "media_id-1")
-        self.assertEqual(nekopull_toml_io._toml_key("weird key\x7f"), r'"weird key\u007f"')
-        self.assertEqual(nekopull_toml_io._toml_value(True), "true")
-        self.assertEqual(nekopull_toml_io._toml_value(False), "false")
-        self.assertEqual(nekopull_toml_io._toml_value(42), "42")
-        self.assertEqual(nekopull_toml_io._toml_value(["a\x7f", 1]), r'["a\u007f", 1]')
-        self.assertEqual(
-            nekopull_toml_io._toml_value({"k\x7f": "v\x7f", "skip": None}),
-            r'{ "k\u007f" = "v\u007f" }',
+    def test_tomlkit_preserves_comments_across_mutations_and_migration(self):
+        initial = (
+            "# top-level comment\n"
+            'apikey = "secret-key"  # inline key comment\n'
+            "\n"
+            "[client]\n"
+            "# client comment\n"
+            'type = "transmission"\n'
+            'url = "http://127.0.0.1:9091/transmission/rpc"\n'
+            "\n"
+            "[[show]]\n"
+            "# first show comment\n"
+            'media_id = "s1"  # keep me\n'
+            'title = "Show One"\n'
+            "\n"
+            "[[show]]\n"
+            "# second show comment\n"
+            'media_id = "s2"\n'
+            'title = "Show Two"\n'
         )
-        with self.assertRaises(TypeError):
-            nekopull_toml_io._toml_value({1, 2})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(tmp, initial)
+            # Credential migration preserves comments
+            self.assertTrue(nekopull_config._stub_config(path, ["apikey"]))
+            after_stub = path.read_text(encoding="utf-8")
+            self.assertIn("# top-level comment", after_stub)
+            self.assertIn("# inline key comment", after_stub)
+            self.assertIn("# first show comment", after_stub)
+            self.assertIn('apikey = "keyring"', after_stub)
+
+            # add, edit, and remove preserve surviving comments
+            with mock.patch("nekopull.api.media_title", return_value="Show Three"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(nekopull.main(["--config", str(path), "add", "s3"]), 0)
+                self.assertEqual(
+                    nekopull.main(["--config", str(path), "edit", "s1", "--levels", "3"]), 0
+                )
+                self.assertEqual(nekopull.main(["--config", str(path), "remove", "s2"]), 0)
+            final = path.read_text(encoding="utf-8")
+            self.assertIn("# top-level comment", final)
+            self.assertIn("# client comment", final)
+            self.assertIn("# first show comment", final)
+            self.assertIn("# keep me", final)
+            self.assertNotIn('media_id = "s2"', final)
+            loaded = load_config(path, migrate=False, resolve=False)
+            self.assertEqual([s.media_id for s in loaded.shows], ["s1", "s3"])
+            self.assertEqual(loaded.shows[0].levels, [3])
 
     def test_atomic_write_text_permissions_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "sub" / "config.toml"
-            nekopull_toml_io._atomic_write_text(target, "first\n")
+            nekopull_config._atomic_write_text(target, "first\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "first\n")
             self.assertEqual([p.name for p in target.parent.iterdir()], ["config.toml"])
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
                 os.chmod(target, 0o640)
 
-            nekopull_toml_io._atomic_write_text(target, "second\n")
+            nekopull_config._atomic_write_text(target, "second\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "second\n")
             if sys.platform != "win32":
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
 
-            with mock.patch("nekopull.toml_io.os.replace", side_effect=OSError("boom")):
+            with mock.patch("nekopull.config.os.replace", side_effect=OSError("boom")):
                 with self.assertRaises(OSError):
-                    nekopull_toml_io._atomic_write_text(target, "corrupt\n")
+                    nekopull_config._atomic_write_text(target, "corrupt\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "second\n")
             self.assertEqual([p.name for p in target.parent.iterdir()], ["config.toml"])
 
@@ -729,7 +755,7 @@ class SecretsTest(unittest.TestCase):
                 path.read_text(), 'apikey = "keyring"\n\n[[show]]\nmedia_id = "s1"\n'
             )
 
-    def test_migration_rewrites_clean_toml(self):
+    def test_migration_preserves_inline_comments(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_config(
                 tmp, 'apikey = "secret-value"  # inline\n\n[[show]]\nmedia_id = "s1"\ntitle = "Show One"\n'
@@ -743,7 +769,7 @@ class SecretsTest(unittest.TestCase):
                 load_config(path)
             text = path.read_text(encoding="utf-8")
             self.assertIn('apikey = "keyring"', text)
-            self.assertNotIn("# inline", text)
+            self.assertIn("# inline", text)
             parsed = tomllib.loads(text)
             self.assertEqual(parsed["apikey"], "keyring")
             self.assertEqual(parsed["show"], [{"media_id": "s1", "title": "Show One"}])

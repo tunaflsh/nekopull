@@ -4,23 +4,32 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import parsing
-from .constants import (
-    JSON_SEARCH_URL,
-    LOG,
-    ME_URL,
-    MEDIA_SEARCH_URL,
-    USER_AGENT,
-    _CODEC_IDS,
-    _MAX_PAGES,
-    _VIDEO_TYPES,
-)
-from .models import NekobtError, Release
+from . import __version__, parsing
+from .parsing import TORRENT_URL, Release, _CODEC_IDS, _VIDEO_TYPES
+
+LOG = logging.getLogger("nekopull")
+
+JSON_SEARCH_URL = "https://nekobt.to/api/v1/torrents/search"
+MEDIA_URL = "https://nekobt.to/media"
+GROUPS_URL = "https://nekobt.to/groups"
+WEB_SEARCH_URL = "https://nekobt.to/search"
+MEDIA_SEARCH_URL = "https://nekobt.to/api/v1/media/search"
+ME_URL = "https://nekobt.to/api/v1/users/@me"
+
+# A safety net, not a real limit: a long show with many groups can need a few
+# dozen pages. With a poll marker a normal poll fetches one.
+_MAX_PAGES = 200
+USER_AGENT = f"nekopull/{__version__}"
+
+
+class NekobtError(RuntimeError):
+    """Raised when nekoBT cannot be queried."""
 
 
 def http_get(

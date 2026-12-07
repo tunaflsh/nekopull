@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import shutil
 import subprocess
 import sys
 
-from .constants import LOG, SECRET_SERVICE
+LOG = logging.getLogger("nekopull")
+
+SECRET_SERVICE = "nekopull"
+SECRET_APIKEY = "apikey"
+SECRET_STUB = "keyring"
+_SECRET_STUBS = frozenset({SECRET_STUB, "libsecret"})
 
 _CRED_TYPE_GENERIC = 1
 _CRED_PERSIST_LOCAL_MACHINE = 2

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import logging
 import time
 import urllib.parse
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .. import api, clients, config as cfg_mod, parsing, selection
-from ..constants import LOG, MEDIA_URL
-from ..models import ClientError, Config, ConfigError, NekobtError, Show
+from ..api import MEDIA_URL, NekobtError
+from ..clients import ClientError
+from ..config import Config, ConfigError, Show
 from ..state import State
+
+LOG = logging.getLogger("nekopull")
 
 _RELOAD_DEBOUNCE = 5.0
 
@@ -114,7 +118,7 @@ def _config_mtime(path: Path) -> float | None:
 
 
 def _daemon_interval(config: Config, options: argparse.Namespace) -> int:
-    return parsing._parse_interval(options.interval or config.interval)
+    return cfg_mod._parse_interval(options.interval or config.interval)
 
 
 def _is_windows_path(path: str) -> bool:

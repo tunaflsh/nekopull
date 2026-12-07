@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .constants import _CODEC_IDS, _LANGUAGES, _RESOLUTIONS, _SHOW_EDITABLE_KEYS
-from .models import Config
+from .config import Config, _SHOW_EDITABLE_KEYS
+from .parsing import _CODEC_IDS, _LANGUAGES, _RESOLUTIONS
 
 _SHOW_OPTION_FLAGS = [
     "--title",

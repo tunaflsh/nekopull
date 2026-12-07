@@ -2,7 +2,21 @@
 
 from __future__ import annotations
 
-from .api import (
+import logging
+
+__version__ = "1.0.0"
+LOG = logging.getLogger("nekopull")
+
+from .api import (  # noqa: E402
+    GROUPS_URL,
+    JSON_SEARCH_URL,
+    ME_URL,
+    MEDIA_SEARCH_URL,
+    MEDIA_URL,
+    TORRENT_URL,
+    USER_AGENT,
+    WEB_SEARCH_URL,
+    NekobtError,
     api_key_valid,
     fetch_feed,
     fetch_releases,
@@ -11,9 +25,18 @@ from .api import (
     media_info,
     media_title,
 )
-from .cli import build_parser, main
-from .clients import CLIENTS, TorrentClient, Transmission, make_client
-from .commands import (
+from .cli import LOG_BACKUPS, LOG_MAX_BYTES, build_parser, main  # noqa: E402
+from .clients import (  # noqa: E402
+    CLIENTS,
+    DEFAULT_CLIENT_TYPE,
+    DEFAULT_CLIENT_URL,
+    ClientConfig,
+    ClientError,
+    TorrentClient,
+    Transmission,
+    make_client,
+)
+from .commands import (  # noqa: E402
     command_add,
     command_daemon,
     command_edit,
@@ -24,43 +47,28 @@ from .commands import (
     command_run,
     command_verify,
 )
-from .completions import command_completion
-from .config import load_config
-from .constants import (
+from .completions import command_completion  # noqa: E402
+from .config import (  # noqa: E402
     CONFIG_PATH,
-    DEFAULT_CLIENT_TYPE,
-    DEFAULT_CLIENT_URL,
-    GROUPS_URL,
-    JSON_SEARCH_URL,
-    LOG,
-    LOG_BACKUPS,
-    LOG_MAX_BYTES,
-    ME_URL,
-    MEDIA_SEARCH_URL,
-    MEDIA_URL,
-    SECRET_APIKEY,
-    SECRET_SERVICE,
-    SECRET_STUB,
     STATE_PATH,
-    TORRENT_URL,
-    USER_AGENT,
-    WEB_SEARCH_URL,
-    __version__,
-)
-from .models import (
-    ClientConfig,
-    ClientError,
     Config,
     ConfigError,
     Defaults,
-    NekobtError,
-    Release,
     Show,
+    load_config,
 )
-from .parsing import parse_episode, release_from_item, split_tags
-from .secrets import read_secret, secret_store_available, secret_tool_available, store_secret
-from .selection import passes_filters, rank, select
-from .state import State
+from .parsing import Release, parse_episode, release_from_item, split_tags  # noqa: E402
+from .secrets import (  # noqa: E402
+    SECRET_APIKEY,
+    SECRET_SERVICE,
+    SECRET_STUB,
+    read_secret,
+    secret_store_available,
+    secret_tool_available,
+    store_secret,
+)
+from .selection import passes_filters, rank, select  # noqa: E402
+from .state import State  # noqa: E402
 
 __all__ = [
     "CLIENTS",

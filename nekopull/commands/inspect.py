@@ -4,15 +4,29 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import logging
 import sqlite3
 import sys
 import urllib.parse
 from pathlib import Path
 
-from .. import api, clients, parsing, terminal
-from ..constants import LOG, MEDIA_URL
-from ..models import ClientError, Config, ConfigError, NekobtError
-from ..state import State
+from .. import api, cli, clients, parsing
+from ..api import MEDIA_URL, NekobtError
+from ..clients import ClientError
+from ..config import Config, ConfigError
+from ..state import State, _parse_forget_spec
+
+LOG = logging.getLogger("nekopull")
+
+
+def _format_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return ",".join(str(item) for item in value) if value else "[]"
+    if isinstance(value, tuple) and len(value) == 2:
+        return f"S{value[0]:02d}" if value[1] == 0 else f"S{value[0]:02d}E{value[1]:02d}"
+    return str(value)
 
 
 def _normalize_media_id(raw_id: str, by_lower: dict[str, str]) -> str:
@@ -26,8 +40,8 @@ def _normalize_media_id(raw_id: str, by_lower: dict[str, str]) -> str:
 
 
 def command_list(config: Config, options: argparse.Namespace | None = None) -> int:
-    aligned = terminal._is_tty()
-    links = terminal._supports_hyperlinks()
+    aligned = cli._is_tty()
+    links = cli._supports_hyperlinks()
     raw_media_id = getattr(options, "media_id", None)
     if raw_media_id is not None:
         by_lower = {show.media_id.lower(): show.media_id for show in config.shows}
@@ -39,8 +53,8 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
                 with State(config.state_path, readonly=True) as state:
                     for label, _season, _episode, title, url in state.episode_details(media_id):
                         display_title = (
-                            terminal._sanitize_inline(title or "")
-                            or terminal._sanitize_inline(url or "")
+                            cli._sanitize_inline(title or "")
+                            or cli._sanitize_inline(url or "")
                             or label
                         )
                         rows.append((label, display_title, url))
@@ -50,13 +64,13 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
             if not rows:
                 return 0
             if aligned:
-                label_w = max(terminal.display_width(label) for label, _, _ in rows)
+                label_w = max(cli.display_width(label) for label, _, _ in rows)
                 for label, display_title, url in rows:
-                    linked_title = terminal._terminal_link(display_title, url, enabled=links)
-                    print(f"{label}{terminal._pad_right(label, label_w)}  {linked_title}")
+                    linked_title = cli._terminal_link(display_title, url, enabled=links)
+                    print(f"{label}{cli._pad_right(label, label_w)}  {linked_title}")
             else:
                 for label, display_title, url in rows:
-                    linked_title = terminal._terminal_link(display_title, url, enabled=links)
+                    linked_title = cli._terminal_link(display_title, url, enabled=links)
                     print(f"{label}\t{linked_title}")
         return 0
 
@@ -73,7 +87,7 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
     show_rows: list[tuple[str, str, str, str]] = []
     for show in config.shows:
         raw_name = titles.get(show.media_id) or show.title or show.media_id
-        display_name = terminal._sanitize_inline(raw_name) or show.media_id
+        display_name = cli._sanitize_inline(raw_name) or show.media_id
         show_url = f"{MEDIA_URL}/{urllib.parse.quote(show.media_id)}"
         overrides = {
             display_map.get(key, key): value
@@ -82,31 +96,29 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
         }
         if show.begin is not None:
             overrides["begin"] = show.begin
-        extra = " ".join(
-            f"{key}={terminal._format_value(value)}" for key, value in overrides.items()
-        )
+        extra = " ".join(f"{key}={_format_value(value)}" for key, value in overrides.items())
         show_rows.append((show.media_id, display_name, show_url, extra))
 
     if not show_rows:
         return 0
 
     if aligned:
-        id_w = max(terminal.display_width(mid) for mid, _, _, _ in show_rows)
+        id_w = max(cli.display_width(mid) for mid, _, _, _ in show_rows)
         has_extra = any(extra for _, _, _, extra in show_rows)
         title_w = (
-            max(terminal.display_width(name) for _, name, _, _ in show_rows) if has_extra else 0
+            max(cli.display_width(name) for _, name, _, _ in show_rows) if has_extra else 0
         )
         for mid, display_name, show_url, extra in show_rows:
-            id_col = f"{mid}{terminal._pad_right(mid, id_w)}"
-            linked_name = terminal._terminal_link(display_name, show_url, enabled=links)
+            id_col = f"{mid}{cli._pad_right(mid, id_w)}"
+            linked_name = cli._terminal_link(display_name, show_url, enabled=links)
             if extra:
-                title_pad = terminal._pad_right(display_name, title_w)
+                title_pad = cli._pad_right(display_name, title_w)
                 print(f"{id_col}  {linked_name}{title_pad}  {extra}")
             else:
                 print(f"{id_col}  {linked_name}")
     else:
         for mid, display_name, show_url, extra in show_rows:
-            linked_name = terminal._terminal_link(display_name, show_url, enabled=links)
+            linked_name = cli._terminal_link(display_name, show_url, enabled=links)
             print(f"{mid}\t{linked_name}" + (f"\t{extra}" if extra else ""))
     return 0
 
@@ -116,7 +128,7 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
     parsed_specs: list[tuple[str, tuple[int, int] | None]] = []
     seen_specs: set[str] = set()
     for raw_spec in options.episode or []:
-        spec, single_pair = parsing._parse_forget_spec(raw_spec)
+        spec, single_pair = _parse_forget_spec(raw_spec)
         if spec not in seen_specs:
             seen_specs.add(spec)
             parsed_specs.append((spec, single_pair))
@@ -186,14 +198,14 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
 
 
 def command_verify(config: Config, config_path: Path | None = None) -> int:
-    aligned = terminal._is_tty()
+    aligned = cli._is_tty()
     labels = ["api key", "nekoBT", config.client.type, "shows"]
     if config_path is not None:
         labels.insert(0, "config")
-    label_w = max(terminal.display_width(label) for label in labels) if aligned else 0
+    label_w = max(cli.display_width(label) for label in labels) if aligned else 0
 
     def emit(label: str, message: str, *, err: bool = False) -> None:
-        pad = terminal._pad_right(label, label_w) if aligned else ""
+        pad = cli._pad_right(label, label_w) if aligned else ""
         print(f"{label}:{pad} {message}", file=sys.stderr if err else sys.stdout)
 
     failures = 0

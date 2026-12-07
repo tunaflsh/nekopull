@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import urllib.parse
 from datetime import datetime, timezone
 
-from .. import api, parsing, terminal
-from ..constants import GROUPS_URL, LOG, WEB_SEARCH_URL, _VIDEO_TYPE_BY_INDEX
-from ..models import ConfigError, NekobtError
+from .. import api, cli, parsing
+from ..api import GROUPS_URL, MEDIA_URL, WEB_SEARCH_URL, NekobtError
+from ..config import ConfigError
+from ..parsing import _VIDEO_TYPE_BY_INDEX
+
+LOG = logging.getLogger("nekopull")
+
+
+def _format_media_line(
+    media_id: str | None,
+    year,
+    title: str,
+    *,
+    links: bool,
+    id_width: int = 8,
+) -> str:
+    mid = cli._sanitize_inline(str(media_id)) if media_id else "?"
+    pad = " " * max(0, id_width - cli.display_width(mid))
+    year_str = str(year).strip() if year not in (None, "") else "????"
+    clean_title = cli._sanitize_inline(title)
+    text = f"{mid}  {year_str:<4}  {clean_title}" if clean_title else f"{mid}  {year_str:<4}"
+    url = f"{MEDIA_URL}/{urllib.parse.quote(mid)}" if media_id else ""
+    return f"{pad}{cli._terminal_link(text, url, enabled=links)}"
 
 
 def _format_group_langs(langs: dict) -> str:
@@ -101,7 +122,7 @@ def _format_detailed_episodes(
         ep_id = str(ep["id"]) if ep.get("id") is not None else ""
         abs_num = ep.get("absolute")
         abs_str = f"#{abs_num}" if abs_num else ""
-        title = terminal._sanitize_inline(str(ep.get("title") or ""))
+        title = cli._sanitize_inline(str(ep.get("title") or ""))
         url = _episode_search_url(media_id, [ep_id], group_id=group_id) if ep_id else ""
         rows.append((ep_tag, abs_str, date_str, status, title, url))
     ep_w = max(len(r[0]) for r in rows)
@@ -114,7 +135,7 @@ def _format_detailed_episodes(
             row_text = f"{ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status:<{status_w}}  {title}"
         else:
             row_text = f"{ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status}"
-        print(f"  {terminal._terminal_link(row_text, url, enabled=links)}")
+        print(f"  {cli._terminal_link(row_text, url, enabled=links)}")
 
 
 def _print_media_episodes(
@@ -224,7 +245,7 @@ def _print_media_episodes(
             f"  ({aired_n}/{total_n} aired, {avail_n} available)"
         )
         url = _episode_search_url(media_id, ep_ids, match_any=len(ep_ids) > 1)
-        print(f"  {terminal._terminal_link(row_text, url, enabled=links)}")
+        print(f"  {cli._terminal_link(row_text, url, enabled=links)}")
 
 
 def _print_media_groups(info: dict, *, links: bool = False) -> None:
@@ -236,7 +257,7 @@ def _print_media_groups(info: dict, *, links: bool = False) -> None:
     rows: list[tuple[int, int, str, str, str, str]] = []
     for g in raw_groups:
         raw_name = str(g.get("name") or g.get("display_name") or "?")
-        name = terminal._sanitize_inline(raw_name) or "?"
+        name = cli._sanitize_inline(raw_name) or "?"
         group_id = str(g.get("id") or "")
         level = g.get("max_level")
         level_num = level if isinstance(level, int) else -1
@@ -245,14 +266,14 @@ def _print_media_groups(info: dict, *, links: bool = False) -> None:
         langs_str = _format_group_langs(g.get("langs") or {})
         rows.append((level_num, ep_count, name, group_id, level_str, langs_str))
     rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
-    name_w = max(terminal.display_width(r[2]) for r in rows)
+    name_w = max(cli.display_width(r[2]) for r in rows)
     ep_w = max(3, max(len(str(r[1])) for r in rows))
     for _, ep_count, name, group_id, level_str, langs_str in rows:
         url = f"{GROUPS_URL}/{urllib.parse.quote(group_id)}" if group_id else ""
-        pad = terminal._pad_right(name, name_w)
+        pad = cli._pad_right(name, name_w)
         extra = f"  {langs_str}" if langs_str else ""
         print(
-            f"  {terminal._terminal_link(name, url, enabled=links)}{pad}"
+            f"  {cli._terminal_link(name, url, enabled=links)}{pad}"
             f"  {level_str}  {ep_count:>{ep_w}} ep{extra}"
         )
 
@@ -281,7 +302,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
     raw_group = getattr(options, "group", None)
     group_filter = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else None
     show_episodes = getattr(options, "episodes", False)
-    links = terminal._supports_hyperlinks()
+    links = cli._supports_hyperlinks()
     raw_query = options.query
     query_text = " ".join(raw_query) if isinstance(raw_query, (list, tuple)) else str(raw_query)
     query = query_text.strip()
@@ -302,7 +323,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                     )
                     return 1
                 print(
-                    terminal._format_media_line(
+                    _format_media_line(
                         info.get("id"), info.get("year"), str(info.get("title") or ""), links=links
                     )
                 )
@@ -316,7 +337,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                 )
                 return 0
             print(
-                terminal._format_media_line(
+                _format_media_line(
                     info.get("id"), info.get("year"), str(info.get("title") or ""), links=links
                 )
             )
@@ -335,17 +356,14 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
         return 1
     id_width = max(
         8,
-        *(
-            terminal.display_width(str(result.get("id") or "?"))
-            for result in results
-        ),
+        *(cli.display_width(str(result.get("id") or "?")) for result in results),
     )
     want_details = show_episodes or group_filter is not None
     for index, result in enumerate(results):
         if index and want_details:
             print()
         print(
-            terminal._format_media_line(
+            _format_media_line(
                 result.get("id"),
                 result.get("year"),
                 str(result.get("title") or ""),

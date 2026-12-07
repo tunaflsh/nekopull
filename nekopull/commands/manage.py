@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 from pathlib import Path
 
-from .. import api, config as cfg_mod, parsing, toml_io
-from ..constants import CONFIG_PATH, LOG, _SECRET_STUBS, _SHOW_EDITABLE_KEYS
-from ..models import Config, ConfigError, NekobtError
+import tomlkit
+
+from .. import api, config as cfg_mod, parsing
+from ..api import NekobtError
+from ..config import CONFIG_PATH, Config, ConfigError, _SHOW_EDITABLE_KEYS
+from ..secrets import _SECRET_STUBS
 from ..state import State
+
+LOG = logging.getLogger("nekopull")
 
 
 def _split_csv_args(values: list[str]) -> list[str]:
@@ -164,7 +170,9 @@ def _apply_show_options(
             entry.pop(key)
             changed = True
     for key, value in pending_sets.items():
-        if entry.get(key) != value or type(entry.get(key)) is not type(value):
+        existing = entry.get(key)
+        existing_val = existing.unwrap() if hasattr(existing, "unwrap") else existing
+        if existing_val != value or type(existing_val) is not type(value):
             changed = True
         entry[key] = value
     return changed
@@ -178,11 +186,12 @@ def command_add(config: Config | None, options: argparse.Namespace) -> int:
     if not raw_ids:
         raise ConfigError(f"{path}: specify at least one show id to add")
 
-    raw, _ = cfg_mod._load_raw_config(path, create=True)
-    shows = list(raw.get("show", []))
+    doc, _ = cfg_mod._load_raw_config(path, create=True)
+    raw_shows = doc.get("show")
+    existing_shows = list(raw_shows) if isinstance(raw_shows, list) else []
     existing_lower = {
         str(entry.get("media_id", "")).lower()
-        for entry in shows
+        for entry in existing_shows
         if isinstance(entry, dict) and entry.get("media_id")
     }
 
@@ -208,16 +217,17 @@ def command_add(config: Config | None, options: argparse.Namespace) -> int:
 
     prepared = _prepare_show_options(path, options, allow_unset=False)
 
-    raw_key = raw.get("apikey", "")
+    raw_key = doc.get("apikey", "")
     apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
-    new_entries: list[dict] = []
+    new_entries: list = []
     for media_id in targets:
         if not parsing._MEDIA_ID_RE.match(media_id):
             LOG.warning(
                 "%r does not look like a nekoBT media id (expected e.g. s1539 or m42)", media_id
             )
-        entry: dict = {"media_id": media_id}
-        _apply_show_options(entry, options, raw, allow_unset=False, prepared=prepared, path=path)
+        entry = tomlkit.table()
+        entry["media_id"] = media_id
+        _apply_show_options(entry, options, doc, allow_unset=False, prepared=prepared, path=path)
         if options.title is None:
             try:
                 fetched = api.media_title(apikey, media_id)
@@ -230,12 +240,14 @@ def command_add(config: Config | None, options: argparse.Namespace) -> int:
                     LOG.warning("%s: no title found; adding without title", media_id)
         new_entries.append(entry)
 
-    shows.extend(new_entries)
-    raw["show"] = shows
-    cfg_mod._parse_config_dict(raw, path, allow_empty_shows=True)
+    if "show" not in doc:
+        doc["show"] = tomlkit.aot()
+    for entry in new_entries:
+        doc["show"].append(entry)
+    cfg_mod._parse_config_dict(doc.unwrap(), path, allow_empty_shows=True)
     if not options.dry_run:
         try:
-            toml_io._atomic_write_text(path, toml_io._dump_config_toml(raw))
+            cfg_mod._atomic_write_text(path, cfg_mod._dump_config_toml(doc))
         except OSError as exc:
             LOG.error("cannot write %s: %s", path, exc)
             return 2
@@ -248,11 +260,12 @@ def command_add(config: Config | None, options: argparse.Namespace) -> int:
 
 def command_remove(config: Config | None, options: argparse.Namespace) -> int:
     path = Path(options.config).expanduser()
-    raw, state_path = cfg_mod._load_raw_config(path, create=False)
-    shows = list(raw.get("show", []))
+    doc, state_path = cfg_mod._load_raw_config(path, create=False)
+    shows = doc.get("show")
+    show_list = list(shows) if isinstance(shows, list) else []
     by_lower = {
         str(entry.get("media_id", "")).lower(): entry
-        for entry in shows
+        for entry in show_list
         if isinstance(entry, dict) and entry.get("media_id")
     }
     targets: list[str] = []
@@ -263,20 +276,23 @@ def command_remove(config: Config | None, options: argparse.Namespace) -> int:
             raise ConfigError(f"{path}: show {raw_id!r} is not configured")
         if key not in seen_lower:
             seen_lower.add(key)
-            targets.append(by_lower[key]["media_id"])
+            targets.append(str(by_lower[key]["media_id"]))
 
-    remaining = [
-        entry for entry in shows if str(entry.get("media_id", "")).lower() not in seen_lower
-    ]
-    if remaining:
-        raw["show"] = remaining
-    else:
-        raw.pop("show", None)
-    cfg_mod._parse_config_dict(raw, path, allow_empty_shows=True)
+    if isinstance(shows, list):
+        remove_indices = [
+            i
+            for i, entry in enumerate(shows)
+            if isinstance(entry, dict) and str(entry.get("media_id", "")).lower() in seen_lower
+        ]
+        for idx in reversed(remove_indices):
+            del shows[idx]
+        if not shows:
+            doc.pop("show", None)
+    cfg_mod._parse_config_dict(doc.unwrap(), path, allow_empty_shows=True)
 
     if not options.dry_run:
         try:
-            toml_io._atomic_write_text(path, toml_io._dump_config_toml(raw))
+            cfg_mod._atomic_write_text(path, cfg_mod._dump_config_toml(doc))
         except OSError as exc:
             LOG.error("cannot write %s: %s", path, exc)
             return 2
@@ -332,16 +348,17 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
     if options.title is not None and options.fetch_title:
         raise ConfigError("cannot use both --title and --fetch-title")
 
-    raw, _ = cfg_mod._load_raw_config(path, create=False)
-    shows = list(raw.get("show", []))
+    doc, _ = cfg_mod._load_raw_config(path, create=False)
+    shows = doc.get("show")
+    show_list = list(shows) if isinstance(shows, list) else []
     if all_shows:
-        if not shows:
+        if not show_list:
             raise ConfigError(f"{path}: no [[show]] entries")
-        indices = list(range(len(shows)))
+        indices = list(range(len(show_list)))
     else:
         by_lower = {
             str(entry.get("media_id", "")).lower(): i
-            for i, entry in enumerate(shows)
+            for i, entry in enumerate(show_list)
             if isinstance(entry, dict) and entry.get("media_id")
         }
         indices = []
@@ -359,7 +376,7 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
 
     prepared = _prepare_show_options(path, options, allow_unset=True)
 
-    raw_key = raw.get("apikey", "")
+    raw_key = doc.get("apikey", "")
     apikey = "" if (not isinstance(raw_key, str) or raw_key in _SECRET_STUBS) else raw_key
     any_changed = False
     failed = 0
@@ -367,11 +384,11 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
     verb = "would update" if options.dry_run else "updated"
 
     for index in indices:
-        entry = dict(shows[index])
+        entry = shows[index]
         fetched_title: str | None = None
         if options.fetch_title and len(indices) > 1:
             try:
-                fetched_title = api.media_title(apikey, entry["media_id"])
+                fetched_title = api.media_title(apikey, str(entry["media_id"]))
             except NekobtError as exc:
                 failed += 1
                 LOG.warning("%s: %s", entry["media_id"], exc)
@@ -383,13 +400,12 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
         changed = _apply_show_options(
             entry,
             options,
-            raw,
+            doc,
             allow_unset=True,
             fetched_title=fetched_title,
             prepared=prepared,
             path=path,
         )
-        shows[index] = entry
         if changed:
             any_changed = True
             label = (
@@ -399,12 +415,11 @@ def command_edit(config: Config | None, options: argparse.Namespace) -> int:
         else:
             messages.append(f"{entry['media_id']}: no changes")
 
-    raw["show"] = shows
-    cfg_mod._parse_config_dict(raw, path, allow_empty_shows=True)
+    cfg_mod._parse_config_dict(doc.unwrap(), path, allow_empty_shows=True)
 
     if any_changed and not options.dry_run:
         try:
-            toml_io._atomic_write_text(path, toml_io._dump_config_toml(raw))
+            cfg_mod._atomic_write_text(path, cfg_mod._dump_config_toml(doc))
         except OSError as exc:
             LOG.error("cannot write %s: %s", path, exc)
             return 2

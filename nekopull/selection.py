@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
 from . import config, parsing
-from .constants import LOG
-from .models import Defaults, Release
+from .config import Defaults
+from .parsing import Release
 from .state import State
+
+LOG = logging.getLogger("nekopull")
 
 
 def _rejection_reason(

@@ -2,13 +2,78 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import parsing
-from .constants import LOG
-from .models import Release
+from .config import ConfigError
+from .parsing import Release
+
+LOG = logging.getLogger("nekopull")
+
+_FORGET_SEASON_ONLY = re.compile(r"^S(\d+)$", re.IGNORECASE)
+_FORGET_RANGE = re.compile(r"^S(\d+)E(\d+)(?:-(?:S(\d+))?E?(\d+))?$", re.IGNORECASE)
+_FORGET_CONT = re.compile(r"^E(\d+)(?:-E?(\d+))?$", re.IGNORECASE)
+
+
+def _parse_forget_spec(spec: str) -> tuple[str, tuple[int, int] | None]:
+    text = str(spec).strip()
+    bad = ConfigError(
+        f"episode/pack spec must look like S03E09, S04E01-E16, or S04 (got {spec!r})"
+    )
+    if not text:
+        raise bad
+    season_only = _FORGET_SEASON_ONLY.fullmatch(text)
+    if season_only:
+        return f"S{int(season_only.group(1)):02d}", None
+
+    last_season: int | None = None
+    pairs: list[tuple[int, int]] = []
+    for raw_part in text.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise bad
+        m_range = _FORGET_RANGE.fullmatch(part)
+        if m_range:
+            season = int(m_range.group(1))
+            start = int(m_range.group(2))
+            if start <= 0:
+                raise bad
+            if m_range.group(4) is not None:
+                if m_range.group(3) is not None and int(m_range.group(3)) != season:
+                    raise bad
+                end = int(m_range.group(4))
+                if end < start:
+                    raise bad
+                pairs.extend((season, ep) for ep in range(start, end + 1))
+            else:
+                pairs.append((season, start))
+            last_season = season
+            continue
+        m_cont = _FORGET_CONT.fullmatch(part)
+        if m_cont and last_season is not None:
+            start = int(m_cont.group(1))
+            end = int(m_cont.group(2)) if m_cont.group(2) is not None else start
+            if start <= 0 or end < start:
+                raise bad
+            pairs.extend((last_season, ep) for ep in range(start, end + 1))
+            continue
+        raise bad
+
+    canonical = parsing._format_episode_span(pairs, 0)
+    unique = set(pairs)
+    single_pair = next(iter(unique)) if len(unique) == 1 else None
+    return canonical, single_pair
+
+
+def _normalize_state_spec(spec: str | tuple[int, int]) -> str:
+    if isinstance(spec, tuple):
+        season, episode = spec
+        return f"S{season:02d}" if episode == 0 else f"S{season:02d}E{episode:02d}"
+    return _parse_forget_spec(spec)[0]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS grabbed (
@@ -144,7 +209,7 @@ class State:
                 )
             self._connection.commit()
             return cursor.rowcount
-        target = parsing._normalize_state_spec(episode)
+        target = _normalize_state_spec(episode)
         hashes = [
             infohash
             for infohash, spec, *_ in self._grabbed_specs(media_id)
@@ -188,7 +253,7 @@ class State:
                 "SELECT COUNT(*) FROM grabbed WHERE media_id = ?", (media_id,)
             ).fetchone()
             return row[0] if row else 0
-        target = parsing._normalize_state_spec(episode)
+        target = _normalize_state_spec(episode)
         return sum(1 for _ih, spec, *_ in self._grabbed_specs(media_id) if spec == target)
 
     def episodes(self, media_id: str) -> list[tuple[int, int]]:

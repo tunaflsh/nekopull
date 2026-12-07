@@ -24,10 +24,10 @@ import nekopull  # noqa: E402
 from nekopull import (  # noqa: E402
     ConfigError,
     State,
+    cli as nekopull_cli,
+    config as nekopull_config,
     load_config,
     state as nekopull_state,
-    terminal as nekopull_terminal,
-    toml_io as nekopull_toml_io,
 )
 from nekopull.commands import (  # noqa: E402
     lookup as nekopull_lookup,
@@ -260,8 +260,8 @@ class CommandsTest(unittest.TestCase):
             )
 
             tty_buf = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=True), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=True), \
+            with mock.patch("nekopull.cli._is_tty", return_value=True), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                     contextlib.redirect_stdout(tty_buf):
                 code = nekopull.main(["--config", str(path), "list", "s1"])
             self.assertEqual(code, 0)
@@ -316,8 +316,8 @@ class CommandsTest(unittest.TestCase):
             with State(config.state_path) as state:
                 state.record_media("s1", "Canonical One")
             tty_buf = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=True), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=True), \
+            with mock.patch("nekopull.cli._is_tty", return_value=True), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                     contextlib.redirect_stdout(tty_buf):
                 self.assertEqual(nekopull.command_list(config), 0)
             self.assertEqual(
@@ -325,8 +325,8 @@ class CommandsTest(unittest.TestCase):
                 ["s1  \x1b]8;;https://nekobt.to/media/s1\x1b\\Canonical One\x1b]8;;\x1b\\"],
             )
             plain_buf = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=False), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=False), \
+            with mock.patch("nekopull.cli._is_tty", return_value=False), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=False), \
                     contextlib.redirect_stdout(plain_buf):
                 self.assertEqual(nekopull.command_list(config), 0)
             self.assertEqual(plain_buf.getvalue().splitlines(), ["s1\tCanonical One"])
@@ -346,8 +346,8 @@ class CommandsTest(unittest.TestCase):
 
             # Piped / non-TTY stays tab-separated for shell completions and scripts
             piped_buf = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=False), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=False), \
+            with mock.patch("nekopull.cli._is_tty", return_value=False), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=False), \
                     contextlib.redirect_stdout(piped_buf):
                 self.assertEqual(nekopull.command_list(config), 0)
             self.assertEqual(
@@ -362,8 +362,8 @@ class CommandsTest(unittest.TestCase):
 
             # TTY without hyperlinks aligns by visual display width with no trailing spaces
             tty_plain = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=True), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=False), \
+            with mock.patch("nekopull.cli._is_tty", return_value=True), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=False), \
                     contextlib.redirect_stdout(tty_plain):
                 self.assertEqual(nekopull.command_list(config), 0)
             lines = tty_plain.getvalue().splitlines()
@@ -378,20 +378,20 @@ class CommandsTest(unittest.TestCase):
             )
             # Check exact visual column of overrides across ASCII and CJK lines
             override_cols = [
-                nekopull_terminal.display_width(line.split("  ")[-2])
+                nekopull_cli.display_width(line.split("  ")[-2])
                 for line in lines[:3]
             ]
             # Every line with an override starts the override at the same visual column
             visual_starts = [
-                nekopull_terminal.display_width(line[: line.index(token)])
+                nekopull_cli.display_width(line[: line.index(token)])
                 for line, token in zip(lines[:3], ("begin=S03E01", "begin=S02E08", "levels=2,3"))
             ]
             self.assertEqual(len(set(visual_starts)), 1, msg=(lines, override_cols))
 
             # TTY with OSC 8 hyperlinks places padding OUTSIDE escape sequences
             tty_links = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=True), \
-                    mock.patch("nekopull.terminal._supports_hyperlinks", return_value=True), \
+            with mock.patch("nekopull.cli._is_tty", return_value=True), \
+                    mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                     contextlib.redirect_stdout(tty_links):
                 self.assertEqual(nekopull.command_list(config), 0)
             link_lines = tty_links.getvalue().splitlines()
@@ -449,15 +449,15 @@ class CommandsTest(unittest.TestCase):
             self.assertIn("begin=S03", output)
 
     def test_display_width_unicode_and_list_edge_cases(self):
-        self.assertEqual(nekopull_terminal.display_width("⭐️"), 2)
-        self.assertEqual(nekopull_terminal.display_width("Show\u200bName"), 8)
-        self.assertEqual(nekopull_terminal.display_width("Show\u200eName\u200f"), 8)
-        self.assertEqual(nekopull_terminal.display_width("Show\u00adName"), 8)
-        self.assertEqual(nekopull_terminal.display_width("Show\x07Name"), 8)
-        self.assertEqual(nekopull_terminal.display_width("1\u20dd"), 1)
-        self.assertEqual(nekopull_terminal.display_width("\u1100\u1161"), 2)
+        self.assertEqual(nekopull_cli.display_width("⭐️"), 2)
+        self.assertEqual(nekopull_cli.display_width("Show\u200bName"), 8)
+        self.assertEqual(nekopull_cli.display_width("Show\u200eName\u200f"), 8)
+        self.assertEqual(nekopull_cli.display_width("Show\u00adName"), 8)
+        self.assertEqual(nekopull_cli.display_width("Show\x07Name"), 8)
+        self.assertEqual(nekopull_cli.display_width("1\u20dd"), 1)
+        self.assertEqual(nekopull_cli.display_width("\u1100\u1161"), 2)
         self.assertEqual(
-            nekopull_terminal.display_width("\U0001f468\u200d\U0001f469\u200d\U0001f467"), 2
+            nekopull_cli.display_width("\U0001f468\u200d\U0001f469\u200d\U0001f467"), 2
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1007,7 +1007,7 @@ class CommandsTest(unittest.TestCase):
 
             # On TTY, verify pads labels so values align at the same column
             tty_out = io.StringIO()
-            with mock.patch("nekopull.terminal._is_tty", return_value=True), \
+            with mock.patch("nekopull.cli._is_tty", return_value=True), \
                     mock.patch("nekopull.api.fetch_releases", return_value=[]), \
                     mock.patch("nekopull.clients.make_client", return_value=client), \
                     mock.patch("nekopull.api.api_key_valid", return_value=True), \
@@ -1265,7 +1265,7 @@ class LookupCommandTest(unittest.TestCase):
             ],
         }
         buf = io.StringIO()
-        with mock.patch("nekopull.terminal._supports_hyperlinks", return_value=True), \
+        with mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
@@ -1280,7 +1280,7 @@ class LookupCommandTest(unittest.TestCase):
 
         # Detailed episode links (with and without --group)
         buf = io.StringIO()
-        with mock.patch("nekopull.terminal._supports_hyperlinks", return_value=True), \
+        with mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group="9volt", episodes=False))
@@ -1291,7 +1291,7 @@ class LookupCommandTest(unittest.TestCase):
         )
 
         buf = io.StringIO()
-        with mock.patch("nekopull.terminal._supports_hyperlinks", return_value=False), \
+        with mock.patch("nekopull.cli._supports_hyperlinks", return_value=False), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
             nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
@@ -1299,15 +1299,15 @@ class LookupCommandTest(unittest.TestCase):
 
         tty = SimpleNamespace(isatty=lambda: True)
         non_tty = SimpleNamespace(isatty=lambda: False)
-        self.assertFalse(nekopull_terminal._supports_hyperlinks(non_tty))
-        with mock.patch("nekopull.terminal.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=True):
-            self.assertTrue(nekopull_terminal._supports_hyperlinks(tty))
-        with mock.patch("nekopull.terminal.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "dumb"}, clear=True):
-            self.assertFalse(nekopull_terminal._supports_hyperlinks(tty))
-        with mock.patch("nekopull.terminal.sys.platform", "win32"), mock.patch.dict(os.environ, {"WT_SESSION": "1"}, clear=True):
-            self.assertTrue(nekopull_terminal._supports_hyperlinks(tty))
-        with mock.patch("nekopull.terminal.sys.platform", "win32"), mock.patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(nekopull_terminal._supports_hyperlinks(tty))
+        self.assertFalse(nekopull_cli._supports_hyperlinks(non_tty))
+        with mock.patch("nekopull.cli.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=True):
+            self.assertTrue(nekopull_cli._supports_hyperlinks(tty))
+        with mock.patch("nekopull.cli.sys.platform", "linux"), mock.patch.dict(os.environ, {"TERM": "dumb"}, clear=True):
+            self.assertFalse(nekopull_cli._supports_hyperlinks(tty))
+        with mock.patch("nekopull.cli.sys.platform", "win32"), mock.patch.dict(os.environ, {"WT_SESSION": "1"}, clear=True):
+            self.assertTrue(nekopull_cli._supports_hyperlinks(tty))
+        with mock.patch("nekopull.cli.sys.platform", "win32"), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(nekopull_cli._supports_hyperlinks(tty))
 
     def test_lookup_limit_positive_and_multi_result_spacing_and_alignment(self):
         parser = nekopull.build_parser()
@@ -1395,12 +1395,12 @@ class LookupCommandTest(unittest.TestCase):
         grp_lines = grp_buf.getvalue().splitlines()[1:]
         self.assertEqual(len(grp_lines), 2)
         self.assertEqual(
-            nekopull_terminal.display_width(grp_lines[0][: grp_lines[0].index("L3")]),
-            nekopull_terminal.display_width(grp_lines[1][: grp_lines[1].index("L2")]),
+            nekopull_cli.display_width(grp_lines[0][: grp_lines[0].index("L3")]),
+            nekopull_cli.display_width(grp_lines[1][: grp_lines[1].index("L2")]),
         )
         self.assertEqual(
-            nekopull_terminal.display_width(grp_lines[0][: grp_lines[0].index("ep")]),
-            nekopull_terminal.display_width(grp_lines[1][: grp_lines[1].index("ep")]),
+            nekopull_cli.display_width(grp_lines[0][: grp_lines[0].index("ep")]),
+            nekopull_cli.display_width(grp_lines[1][: grp_lines[1].index("ep")]),
         )
 
         # Empty/whitespace lookup query is rejected without calling the API
@@ -1427,11 +1427,11 @@ class LookupCommandTest(unittest.TestCase):
 
         # _format_media_line aligns empty year as ???? and avoids trailing spaces for empty title
         self.assertEqual(
-            nekopull_terminal._format_media_line("s1", "", "Title", links=False),
+            nekopull_lookup._format_media_line("s1", "", "Title", links=False),
             "      s1  ????  Title",
         )
         self.assertEqual(
-            nekopull_terminal._format_media_line("s1", 2025, "   ", links=False),
+            nekopull_lookup._format_media_line("s1", 2025, "   ", links=False),
             "      s1  2025",
         )
 
@@ -1454,7 +1454,7 @@ class ShowManagementTest(unittest.TestCase):
                 }
             ],
         }
-        dumped = nekopull_toml_io._dump_config_toml(raw)
+        dumped = nekopull_config._dump_config_toml(raw)
         self.assertEqual(tomllib.loads(dumped), raw)
 
     def test_show_title_parsed_and_displayed_by_list(self):
@@ -1725,7 +1725,7 @@ class ShowManagementTest(unittest.TestCase):
                     ["--config", str(path), "edit", "s1", "--title", "New"],
                     ["--config", str(path), "remove", "s1"],
                 ):
-                    with mock.patch("nekopull.toml_io._atomic_write_text", side_effect=OSError("disk full")), \
+                    with mock.patch("nekopull.config._atomic_write_text", side_effect=OSError("disk full")), \
                             self.assertLogs("nekopull", level="ERROR") as logs:
                         code = nekopull.main(argv)
                     self.assertEqual(code, 2, argv)

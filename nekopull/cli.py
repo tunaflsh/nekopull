@@ -1,27 +1,91 @@
-"""Argument parser, logging setup, and CLI entrypoint."""
+"""Argument parser, terminal formatting helpers, logging setup, and CLI entrypoint."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import logging.handlers
+import os
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
-from . import completions, config as cfg_mod, constants
-from .commands import (
-    command_add,
-    command_daemon,
-    command_edit,
-    command_forget,
-    command_list,
-    command_lookup,
-    command_remove,
-    command_run,
-    command_verify,
-)
-from .constants import CONFIG_PATH, LOG, LOG_BACKUPS, _SHOW_EDITABLE_KEYS, __version__
-from .models import ConfigError, NekobtError
+from . import __version__, completions, config as cfg_mod
+from .api import NekobtError
+from .config import CONFIG_PATH, ConfigError, _SHOW_EDITABLE_KEYS
+
+LOG = logging.getLogger("nekopull")
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUPS = 3
+
+_INLINE_WS = re.compile(r"[\t\r\n]+")
+_ZERO_WIDTH_CATEGORIES = frozenset({"Mn", "Me", "Cf", "Cc"})
+
+
+def _default_log_path() -> Path:
+    return cfg_mod._default_state_path().with_name("nekopull.log")
+
+
+def _sanitize_inline(text: str) -> str:
+    """Collapse embedded tabs/newlines so single-line table/TSV cells stay intact."""
+    return _INLINE_WS.sub(" ", text).strip()
+
+
+def display_width(text: str) -> int:
+    """Return the visual terminal column width of a plain string."""
+    width = 0
+    join_next = False
+    for ch in text:
+        if ch == "\u200d":
+            join_next = True
+            continue
+        code = ord(ch)
+        if (
+            unicodedata.combining(ch)
+            or unicodedata.category(ch) in _ZERO_WIDTH_CATEGORIES
+            or 0x1160 <= code <= 0x11FF
+            or 0xD7B0 <= code <= 0xD7FF
+        ):
+            continue
+        if join_next:
+            join_next = False
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+    return width
+
+
+def _pad_right(text: str, width: int) -> str:
+    """Return spaces needed to pad ``text`` on the right to ``width`` columns."""
+    return " " * max(0, width - display_width(text))
+
+
+def _is_tty(stream=None) -> bool:
+    stream = sys.stdout if stream is None else stream
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _supports_hyperlinks(stream=None) -> bool:
+    if not _is_tty(stream):
+        return False
+    if sys.platform == "win32":
+        return bool(
+            os.environ.get("WT_SESSION")
+            or os.environ.get("TERM_PROGRAM")
+            or os.environ.get("TERM")
+        )
+    return os.environ.get("TERM") != "dumb"
+
+
+def _terminal_link(text: str, url: str, *, enabled: bool | None = None) -> str:
+    if enabled is None:
+        enabled = _supports_hyperlinks()
+    if not enabled or not url:
+        return text
+    return f"\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\"
 
 
 def _int_at_least(minimum: int):
@@ -121,6 +185,18 @@ def _add_show_option_args(subparser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .commands import (
+        command_add,
+        command_daemon,
+        command_edit,
+        command_forget,
+        command_list,
+        command_lookup,
+        command_remove,
+        command_run,
+        command_verify,
+    )
+
     parser = argparse.ArgumentParser(
         prog="nekopull", description="Watch nekoBT for new episodes of the shows you follow."
     )
@@ -284,13 +360,13 @@ def _configure_logging(
     target = (
         log_file.expanduser()
         if log_file is not None
-        else (constants._default_log_path() if sys.stderr is None else None)
+        else (_default_log_path() if sys.stderr is None else None)
     )
     if target is not None:
         target.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.handlers.RotatingFileHandler(
             target,
-            maxBytes=constants.LOG_MAX_BYTES,
+            maxBytes=LOG_MAX_BYTES,
             backupCount=log_backups,
             encoding="utf-8",
         )

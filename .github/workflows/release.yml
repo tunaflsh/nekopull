@@ -23,6 +23,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip pyinstaller
+          python -m pip install .
           choco install innosetup --yes --no-progress
 
       - name: Build Windows executables and installer

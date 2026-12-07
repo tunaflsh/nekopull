@@ -1,29 +1,203 @@
-"""Configuration parsing, validation, and credential loading."""
+"""Configuration models, parsing, validation, credential loading, and TOML I/O."""
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import shutil
+import sys
+import tempfile
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import clients, constants, parsing, secrets, toml_io
-from .constants import (
-    CONFIG_PATH,
-    DEFAULT_CLIENT_TYPE,
-    DEFAULT_CLIENT_URL,
-    SECRET_APIKEY,
-    SECRET_SERVICE,
-    _CLIENT_KEYS,
-    _CODECS,
-    _DEFAULT_KEYS,
-    _LANGUAGES,
-    _SECRET_STUBS,
-    _SHOW_KEYS,
-    _TOGGLE_KEYS,
-    _TOP_LEVEL_KEYS,
-    _VIDEO_TYPES,
+import tomlkit
+import tomlkit.exceptions
+
+from . import clients, parsing, secrets
+from .clients import DEFAULT_CLIENT_TYPE, DEFAULT_CLIENT_URL, ClientConfig
+from .parsing import _CODECS, _LANGUAGES, _VIDEO_TYPES
+from .secrets import SECRET_APIKEY, SECRET_SERVICE, SECRET_STUB, _SECRET_STUBS
+
+LOG = logging.getLogger("nekopull")
+
+
+class ConfigError(RuntimeError):
+    """Raised when config.toml is unusable."""
+
+
+def _default_config_path() -> Path:
+    override = os.environ.get("NEKOPULL_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData/Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "nekopull/config.toml"
+
+
+def _default_state_path() -> Path:
+    override = os.environ.get("NEKOPULL_STATE")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    return base / "nekopull/state.db"
+
+
+CONFIG_PATH = _default_config_path()
+STATE_PATH = _default_state_path()
+
+
+@dataclass(slots=True)
+class Defaults:
+    levels: list[int] = field(default_factory=list)
+    codecs: list[str] = field(default_factory=list)
+    video_types: list[str] = field(default_factory=list)
+    resolutions: list[str] = field(default_factory=lambda: ["1080p"])
+    allow_batch: bool = False
+    private_magnet: bool = True
+    subdir: bool | str = False
+    groups: list[str] = field(default_factory=list)
+    audio: list[str] = field(default_factory=list)
+    subs: list[str] = field(default_factory=list)
+    hardsub: bool | None = None
+    mtl: bool | None = None
+    otl: bool | None = None
+
+    def merged(self, overrides: dict) -> Defaults:
+        data = {
+            "levels": list(self.levels),
+            "codecs": list(self.codecs),
+            "video_types": list(self.video_types),
+            "resolutions": list(self.resolutions),
+            "allow_batch": self.allow_batch,
+            "private_magnet": self.private_magnet,
+            "subdir": self.subdir,
+            "groups": list(self.groups),
+            "audio": list(self.audio),
+            "subs": list(self.subs),
+            "hardsub": self.hardsub,
+            "mtl": self.mtl,
+            "otl": self.otl,
+        }
+        for key, value in overrides.items():
+            if value is not None:
+                data[key] = value
+        return Defaults(**data)
+
+
+@dataclass(slots=True)
+class Show:
+    media_id: str
+    title: str | None = None
+    levels: list[int] | None = None
+    codecs: list[str] | None = None
+    video_types: list[str] | None = None
+    resolutions: list[str] | None = None
+    groups: list[str] | None = None
+    allow_batch: bool | None = None
+    private_magnet: bool | None = None
+    subdir: bool | str | None = None
+    audio: list[str] | None = None
+    subs: list[str] | None = None
+    hardsub: bool | None = None
+    mtl: bool | None = None
+    otl: bool | None = None
+    begin: tuple[int, int] | int | None = None
+
+    def overrides(self) -> dict:
+        return {
+            "levels": None if self.levels is None else list(self.levels),
+            "codecs": None if self.codecs is None else list(self.codecs),
+            "video_types": None if self.video_types is None else list(self.video_types),
+            "resolutions": None if self.resolutions is None else list(self.resolutions),
+            "allow_batch": self.allow_batch,
+            "private_magnet": self.private_magnet,
+            "subdir": self.subdir,
+            "groups": None if self.groups is None else list(self.groups),
+            "audio": None if self.audio is None else list(self.audio),
+            "subs": None if self.subs is None else list(self.subs),
+            "hardsub": self.hardsub,
+            "mtl": self.mtl,
+            "otl": self.otl,
+        }
+
+
+@dataclass(slots=True)
+class Config:
+    apikey: str
+    apikey_source: str
+    defaults: Defaults
+    shows: list[Show]
+    client: ClientConfig = field(default_factory=ClientConfig)
+    state_path: Path = STATE_PATH
+    interval: str = "1d"
+
+
+_TOP_LEVEL_KEYS = {"apikey", "state_path", "interval", "defaults", "show", "client"}
+_SHOW_KEYS = {
+    "media_id",
+    "title",
+    "begin",
+    "levels",
+    "codec",
+    "type",
+    "resolutions",
+    "groups",
+    "batch",
+    "private_magnet",
+    "subdir",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
+}
+_SHOW_EDITABLE_KEYS = _SHOW_KEYS - {"media_id"}
+_DEFAULT_KEYS = {
+    "levels",
+    "codec",
+    "type",
+    "resolutions",
+    "batch",
+    "private_magnet",
+    "subdir",
+    "groups",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
+}
+_TOGGLE_KEYS = {"hardsub", "mtl", "otl"}
+_CLIENT_KEYS = {"type", "url", "username", "password", "download_dir"}
+
+_TOP_SCALAR_ORDER = ("apikey", "state_path", "interval")
+_CLIENT_KEY_ORDER = ("type", "url", "username", "password", "download_dir")
+_DEFAULTS_KEY_ORDER = (
+    "levels",
+    "codec",
+    "type",
+    "resolutions",
+    "groups",
+    "audio",
+    "subs",
+    "hardsub",
+    "mtl",
+    "otl",
+    "batch",
+    "private_magnet",
+    "subdir",
 )
-from .models import ClientConfig, Config, ConfigError, Defaults, Show
+_SHOW_KEY_ORDER = ("media_id", "title", "begin", *_DEFAULTS_KEY_ORDER)
+
+_INTERVAL = re.compile(r"^\s*(\d+)\s*([smhd])\s*$")
+_INTERVAL_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 _BEGIN_SEASON = re.compile(r"(?i)^\s*S(\d{1,2})(?:E(\d{1,3}))?\s*$")
 _BEGIN_ABSOLUTE = re.compile(r"^\s*(\d{1,4})\s*$")
@@ -38,6 +212,16 @@ _WINDOWS_RESERVED_NAMES = frozenset(
         *(f"LPT{i}" for i in range(1, 10)),
     }
 )
+
+
+def _parse_interval(value: str) -> int:
+    match = _INTERVAL.match(str(value))
+    if not match:
+        raise ConfigError(f"interval must look like 30m, 1h or 1d (got {value!r})")
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ConfigError(f"interval must be greater than zero (got {value!r})")
+    return amount * _INTERVAL_SECONDS[match.group(2)]
 
 
 def _language_matches(have, want: str) -> bool:
@@ -329,9 +513,9 @@ def _parse_config_dict(
     interval = raw.get("interval", "1d")
     if not isinstance(interval, str):
         raise ConfigError(f"{path}: `interval` must be a string")
-    parsing._parse_interval(interval)  # validated here so a typo fails at load
+    _parse_interval(interval)  # validated here so a typo fails at load
 
-    state_raw = raw.get("state_path", constants.STATE_PATH)
+    state_raw = raw.get("state_path", STATE_PATH)
     if not isinstance(state_raw, (str, Path)):
         raise ConfigError(f"{path}: `state_path` must be a string")
     # Default to the state directory, not next to the config: the state is
@@ -482,7 +666,7 @@ def load_config(
         ),
         download_dir=download_dir,
     )
-    if stubbed and not toml_io._stub_config(path, stubbed):
+    if stubbed and not _stub_config(path, stubbed):
         raise ConfigError(
             f"{path}: stored credentials in {secrets._secret_backend_name()}"
             " but could not rewrite the file; replace them with the stub by hand"
@@ -499,19 +683,136 @@ def load_config(
     )
 
 
-def _load_raw_config(path: Path, *, create: bool = False) -> tuple[dict, Path]:
+def _ordered_keys(table: dict, preferred: tuple[str, ...]) -> list[str]:
+    seen = [key for key in preferred if key in table]
+    rest = sorted(key for key in table if key not in preferred)
+    return [*seen, *rest]
+
+
+def _build_toml_document(raw: dict) -> tomlkit.TOMLDocument:
+    doc = tomlkit.document()
+    scalar_keys = [
+        key
+        for key in _ordered_keys(raw, _TOP_SCALAR_ORDER)
+        if key not in {"client", "defaults", "show"} and not isinstance(raw[key], dict)
+    ]
+    for key in scalar_keys:
+        if raw[key] is not None:
+            doc[key] = raw[key]
+
+    for section, preferred in (("client", _CLIENT_KEY_ORDER), ("defaults", _DEFAULTS_KEY_ORDER)):
+        table = raw.get(section)
+        if isinstance(table, dict):
+            tbl = tomlkit.table()
+            for key in _ordered_keys(table, preferred):
+                if table[key] is not None:
+                    tbl[key] = table[key]
+            doc[section] = tbl
+
+    for key in sorted(raw):
+        if key not in {"client", "defaults", "show"} and isinstance(raw[key], dict):
+            tbl = tomlkit.table()
+            for subkey in sorted(raw[key]):
+                if raw[key][subkey] is not None:
+                    tbl[subkey] = raw[key][subkey]
+            doc[key] = tbl
+
+    shows = raw.get("show")
+    if isinstance(shows, list):
+        aot = tomlkit.aot()
+        for entry in shows:
+            if isinstance(entry, dict):
+                tbl = tomlkit.table()
+                for key in _ordered_keys(entry, _SHOW_KEY_ORDER):
+                    if entry[key] is not None:
+                        tbl[key] = entry[key]
+                aot.append(tbl)
+        if aot:
+            doc["show"] = aot
+    return doc
+
+
+def _dump_config_toml(raw: dict) -> str:
+    """Serialize a validated config mapping or TOMLDocument with tomlkit."""
+    if isinstance(raw, tomlkit.TOMLDocument):
+        text = tomlkit.dumps(raw)
+        return text if (not text or text.endswith("\n")) else text + "\n"
+    text = tomlkit.dumps(_build_toml_document(raw))
+    return text if (not text or text.endswith("\n")) else text + "\n"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    existed = path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        if existed:
+            shutil.copymode(path, temporary)
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def _stub_config(path: Path, keys: list[str]) -> bool:
+    """Replace migrated credential values with the stub, preserving comments."""
+    try:
+        doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    except (OSError, tomlkit.exceptions.TOMLKitError) as exc:
+        LOG.warning("cannot read %s to move credentials: %s", path, exc)
+        return False
+    for key in keys:
+        if key == "apikey":
+            if key not in doc:
+                LOG.warning("cannot find `%s =` in %s", key, path)
+                return False
+            doc[key] = SECRET_STUB
+        else:
+            client = doc.get("client")
+            if not isinstance(client, dict) or key not in client:
+                LOG.warning("cannot find `[client] %s =` in %s", key, path)
+                return False
+            client[key] = SECRET_STUB
+    try:
+        _atomic_write_text(path, _dump_config_toml(doc))
+    except OSError as exc:
+        LOG.warning("cannot rewrite %s: %s", path, exc)
+        return False
+    LOG.info(
+        "credentials moved to %s; %s now uses the stub",
+        secrets._secret_backend_name(),
+        path,
+    )
+    return True
+
+
+def _load_raw_config(
+    path: Path, *, create: bool = False
+) -> tuple[tomlkit.TOMLDocument, Path]:
     path = Path(path).expanduser()
     if not path.exists():
         if not create:
             raise _missing_config_error(path)
-        raw: dict = {}
+        doc = tomlkit.document()
     else:
         try:
-            with path.open("rb") as handle:
-                raw = tomllib.load(handle)
+            doc = tomlkit.parse(path.read_text(encoding="utf-8"))
         except OSError as exc:
             raise ConfigError(f"cannot read {path}: {exc}") from None
-        except tomllib.TOMLDecodeError as exc:
+        except tomlkit.exceptions.TOMLKitError as exc:
             raise ConfigError(f"{path}: {exc}") from None
-    _, _, _, _, _, _, state_path, _ = _parse_config_dict(raw, path, allow_empty_shows=True)
-    return raw, state_path
+    _, _, _, _, _, _, state_path, _ = _parse_config_dict(
+        doc.unwrap(), path, allow_empty_shows=True
+    )
+    return doc, state_path

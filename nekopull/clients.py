@@ -7,9 +7,27 @@ import http.client
 import json
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 
-from .constants import USER_AGENT
-from .models import ClientConfig, ClientError, ConfigError
+from .api import USER_AGENT
+
+DEFAULT_CLIENT_TYPE = "transmission"
+DEFAULT_CLIENT_URL = "http://127.0.0.1:9091/transmission/rpc"
+
+
+class ClientError(RuntimeError):
+    """Raised when the torrent client cannot be reached or refuses a request."""
+
+
+@dataclass(slots=True)
+class ClientConfig:
+    """Connection settings handed to a torrent client backend."""
+
+    type: str = DEFAULT_CLIENT_TYPE
+    url: str = DEFAULT_CLIENT_URL
+    username: str = ""
+    password: str = ""
+    download_dir: str | None = None
 
 
 class TorrentClient:
@@ -121,6 +139,8 @@ CLIENTS: dict[str, type[TorrentClient]] = {Transmission.name: Transmission}
 def make_client(config: ClientConfig) -> TorrentClient:
     backend = CLIENTS.get(config.type)
     if backend is None:
+        from .config import ConfigError
+
         raise ConfigError(
             f"unsupported client `{config.type}` (known: {', '.join(sorted(CLIENTS))})"
         )
