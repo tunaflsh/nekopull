@@ -1,4 +1,4 @@
-# Copy to ~/.config/nekopull/config.toml
+# Copy to ~/.config/nekopull/config.toml (Linux) or %APPDATA%\nekopull\config.toml (Windows)
 
 # API key. Optional: without it nekoBT searches run anonymously, with lower
 # rate limits and public magnets only. Uncomment and fill in if you have one.
@@ -40,7 +40,7 @@ password = ""
 media_id = "s1539"
 title = "Dusk Beyond the End of the World"
 
-# Per-show keys override [defaults], and private_magnet can be set here too:
+# Per-show keys override [defaults]:
 [[show]]
 media_id = "s4147"
 title = "Fire Force"

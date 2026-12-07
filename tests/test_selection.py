@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Tests for release filtering, ranking, and episode selection."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import nekopull  # noqa: E402
+from nekopull import Defaults, State, passes_filters, rank, select  # noqa: E402
+from tests.helpers import HASH, make_release  # noqa: E402
+
+
+class FilterTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = Defaults(levels=[3], resolutions=["1080p"])
+
+    def test_level_must_be_accepted(self):
+        self.assertFalse(passes_filters(make_release(level=0), self.settings))
+        self.assertTrue(passes_filters(make_release(level=3), self.settings))
+
+    def test_no_level_filter_accepts_everything(self):
+        settings = Defaults(resolutions=["1080p"])
+        self.assertTrue(passes_filters(make_release(level=0), settings))
+
+    def test_untagged_release_rejected_when_levels_set(self):
+        self.assertFalse(passes_filters(make_release(level=None), self.settings))
+
+    def test_unaired_release_is_skipped(self):
+        self.assertFalse(passes_filters(make_release(aired=False), self.settings))
+
+    def test_resolution(self):
+        self.assertFalse(passes_filters(make_release(resolution="720p"), self.settings))
+
+    def test_codec(self):
+        settings = Defaults(codecs=["h265"])
+        self.assertTrue(passes_filters(make_release(codec="h265"), settings))
+        self.assertFalse(passes_filters(make_release(codec="h264"), settings))
+
+    def test_video_type(self):
+        settings = Defaults(video_types=["web_dl"])
+        self.assertTrue(passes_filters(make_release(video_type="web_dl"), settings))
+        self.assertFalse(passes_filters(make_release(video_type="web_encode"), settings))
+
+    def test_batch(self):
+        batch = make_release(batch=True)
+        self.assertFalse(passes_filters(batch, self.settings))
+        relaxed = Defaults(resolutions=["1080p"], allow_batch=True)
+        self.assertTrue(passes_filters(batch, relaxed))
+
+    def test_prefers_higher_level(self):
+        settings = Defaults(resolutions=["1080p"])
+        self.assertLess(
+            rank(make_release(level=3), settings), rank(make_release(level=0), settings)
+        )
+
+    def test_resolution_order_breaks_a_tie(self):
+        settings = Defaults(resolutions=["1080p", "720p"])
+        hd = make_release(resolution="1080p")
+        sd = make_release(resolution="720p")
+        self.assertLess(rank(hd, settings), rank(sd, settings))
+
+    def test_group_beats_resolution(self):
+        settings = Defaults(resolutions=["1080p", "720p"], groups=["erai-raws"])
+        wanted = make_release(resolution="720p", group="erai-raws")
+        other = make_release(resolution="1080p", group="toonshub")
+        self.assertLess(rank(wanted, settings), rank(other, settings))
+
+    def test_level_beats_type_and_codec(self):
+        settings = Defaults(
+            resolutions=["1080p"], video_types=["web_dl", "web_encode"], codecs=["h265", "h264"]
+        )
+        better_subs = make_release(level=3, video_type="web_encode", codec="h264")
+        nicer_source = make_release(level=0, video_type="web_dl", codec="h265")
+        self.assertLess(rank(better_subs, settings), rank(nicer_source, settings))
+
+    def test_type_then_codec_break_ties(self):
+        settings = Defaults(
+            resolutions=["1080p"], video_types=["web_dl", "web_encode"], codecs=["h265", "h264"]
+        )
+        web = make_release(video_type="web_dl", codec="h264")
+        encode = make_release(video_type="web_encode", codec="h265")
+        self.assertLess(rank(web, settings), rank(encode, settings))
+        self.assertLess(
+            rank(make_release(codec="h265"), settings),
+            rank(make_release(codec="h264"), settings),
+        )
+
+    def test_audio_requires_every_listed_track(self):
+        single = Defaults(audio=["ja"])
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja"})), single))
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja", "en"})), single))
+        self.assertFalse(passes_filters(make_release(audio_lang=frozenset({"en"})), single))
+        both = Defaults(audio=["ja", "en"])
+        self.assertTrue(passes_filters(make_release(audio_lang=frozenset({"ja", "en"})), both))
+        self.assertFalse(passes_filters(make_release(audio_lang=frozenset({"ja"})), both))
+
+    def test_a_bare_language_accepts_its_variants(self):
+        self.assertTrue(
+            passes_filters(make_release(audio_lang=frozenset({"zh-hans"})), Defaults(audio=["zh"]))
+        )
+        # enm (English (Weeb)) is its own code, not an English variant
+        self.assertFalse(
+            passes_filters(make_release(sub_lang=frozenset({"enm"})), Defaults(subs=["en"]))
+        )
+
+    def test_subs_accept_official_or_fansub(self):
+        settings = Defaults(subs=["en"])
+        self.assertTrue(passes_filters(make_release(sub_lang=frozenset({"en"})), settings))
+        self.assertTrue(passes_filters(make_release(fsub_lang=frozenset({"en"})), settings))
+        self.assertFalse(
+            passes_filters(
+                make_release(sub_lang=frozenset({"de"}), fsub_lang=frozenset({"de"})), settings
+            )
+        )
+        self.assertFalse(passes_filters(make_release(), settings))
+
+    def test_toggles_must_be_requested_explicitly(self):
+        self.assertFalse(passes_filters(make_release(hardsub=True), Defaults(hardsub=False)))
+        self.assertTrue(passes_filters(make_release(hardsub=False), Defaults(hardsub=False)))
+        self.assertTrue(passes_filters(make_release(hardsub=True), Defaults()))
+        self.assertFalse(passes_filters(make_release(mtl=True), Defaults(mtl=False)))
+        self.assertFalse(passes_filters(make_release(otl=True), Defaults(otl=False)))
+        self.assertTrue(passes_filters(make_release(mtl=True), Defaults(mtl=True)))
+
+    def test_group_preference_wins_ties(self):
+        settings = Defaults(resolutions=["1080p"], groups=["Erai-raws"])
+        wanted = make_release(group="erai-raws")
+        other = make_release(group="toonshub")
+        self.assertLess(rank(wanted, settings), rank(other, settings))
+
+    def test_begin_skips_older_episodes(self):
+        settings = Defaults()
+        begin = (3, 7)
+        self.assertFalse(passes_filters(make_release(season=3, episode=6), settings, begin))
+        self.assertTrue(passes_filters(make_release(season=3, episode=7), settings, begin))
+        self.assertTrue(passes_filters(make_release(season=4, episode=1), settings, begin))
+
+    def test_absolute_begin_filters_by_absolute_number(self):
+        settings = Defaults()
+        self.assertFalse(passes_filters(make_release(absolute=54), settings, 55))
+        self.assertTrue(passes_filters(make_release(absolute=55), settings, 55))
+        # releases without an absolute episode number must not bypass an integer begin
+        self.assertFalse(passes_filters(make_release(absolute=None), settings, 55))
+
+    def test_joint_release_groups_matched_for_ranking(self):
+        item = {
+            "title": "Show S01E01 1080p",
+            "infohash": "a" * 40,
+            "groups": [
+                {"name": "himejoshi", "display_name": "Himejoshi"},
+                {"name": "frixysubs", "display_name": "FrixySubs"},
+            ],
+        }
+        release = nekopull.release_from_item(item, {})
+        self.assertEqual(release.groups, ("himejoshi", "frixysubs"))
+        other = make_release(group="other")
+        settings = Defaults(resolutions=["1080p"], groups=["FrixySubs"])
+        self.assertLess(rank(release, settings), rank(other, settings))
+
+    def test_rank_respects_groups_preference_order(self):
+        settings = Defaults(resolutions=["1080p"], groups=["FirstGroup", "SecondGroup"])
+        first = make_release(group="firstgroup")
+        second = make_release(group="secondgroup")
+        other = make_release(group="other")
+        self.assertLess(rank(first, settings), rank(second, settings))
+        self.assertLess(rank(second, settings), rank(other, settings))
+
+
+class SelectTest(unittest.TestCase):
+    def test_one_per_episode_best_wins(self):
+        settings = Defaults(resolutions=["1080p"])
+        picks = select(
+            [
+                make_release(episode=1, level=1, group="a"),
+                make_release(episode=1, level=3, group="b"),
+                make_release(episode=2, level=3, group="c"),
+            ],
+            settings,
+        )
+        self.assertEqual([release.episode for release in picks], [1, 2])
+        self.assertEqual(picks[0].group, "b")
+
+    def test_packs_are_skipped_unless_allowed(self):
+        settings = Defaults(resolutions=["1080p"])
+        packs = [make_release(episode=0, batch=True)]
+        self.assertEqual(select(packs, settings), [])
+        relaxed = Defaults(resolutions=["1080p"], allow_batch=True)
+        self.assertEqual(len(select(packs, relaxed)), 1)
+
+    def test_state_skips_known_episode(self):
+        settings = Defaults(resolutions=["1080p"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = State(Path(tmp) / "state.db")
+            release = make_release(season=3, episode=7)
+            self.assertEqual(len(select([release], settings, media_id="s1", state=state)), 1)
+            state.record("s1", release)
+            self.assertEqual(select([release], settings, media_id="s1", state=state), [])
+            self.assertTrue(state.has_release(HASH))
+            reopened = State(Path(tmp) / "state.db")
+            self.assertTrue(reopened.has_episode("s1", 3, 7))
+            reopened.close()
+            state.close()
+
+    def test_select_logs_rejections_skips_and_candidates(self):
+        settings = Defaults(resolutions=["1080p"], levels=[3])
+        with tempfile.TemporaryDirectory() as tmp:
+            with State(Path(tmp) / "state.db") as state:
+                state.record("s1", make_release(season=1, episode=1, infohash="aaaa1111"))
+                releases = [
+                    make_release(episode=1, level=3, infohash="bbbb2222", title="Ep1 new"),
+                    make_release(
+                        episode=2,
+                        level=0,
+                        infohash="cccc3333",
+                        title="Ep2 wrong level",
+                        url="https://nekobt.to/torrents/99",
+                    ),
+                    make_release(
+                        episode=2,
+                        level=3,
+                        infohash="dddd4444",
+                        video_type="web_dl",
+                        title="Ep2 winner",
+                        episode_source="title",
+                        url="https://nekobt.to/torrents/101",
+                    ),
+                    make_release(
+                        episode=2,
+                        level=3,
+                        infohash="eeee5555",
+                        video_type="web_encode",
+                        title="Ep2 runner up",
+                        episode_source="mapped",
+                    ),
+                ]
+                with self.assertLogs("nekopull", level="DEBUG") as logs:
+                    picks = select(releases, settings, media_id="s1", state=state)
+        self.assertEqual([r.infohash for r in picks], ["dddd4444"])
+        joined = "\n".join(logs.output)
+        self.assertIn("s1: skipped S01E01 (1 candidate(s)): episode already in state", joined)
+        self.assertIn(
+            "s1: rejected S01E02 cccc3333 (Ep2 wrong level): level 0 not in [3] https://nekobt.to/torrents/99",
+            joined,
+        )
+        self.assertIn("s1: picked S01E02 (title) from 2 candidate(s): dddd4444", joined)
+        self.assertIn("https://nekobt.to/torrents/101", joined)
+        self.assertIn("s1:   not picked S01E02: eeee5555", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

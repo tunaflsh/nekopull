@@ -10,9 +10,12 @@ today, others by adding a backend.
 
 Download `nekopull-<version>-setup.exe` from GitHub Releases (no Python
 required). It installs `nekopull.exe` (CLI) and `nekopullw.exe` (windowless
-daemon), optionally creates an initial `config.toml` from your chosen client
-and filter defaults, adds `nekopull` to `PATH`, and registers logon startup by
-default. Open a new terminal afterwards if `PATH` was updated.
+daemon), adds `nekopull` to `PATH`, and registers logon startup by default. On a
+fresh install, the wizard can create `%APPDATA%\nekopull\config.toml` from your
+client and default filter settings (`resolutions = ["1080p"]`, `Sub levels`
+blank for any level `0=official..3=fansub`, and no `[[show]]` entries yet);
+upgrades stop any running `nekopullw.exe` and keep your existing `config.toml`.
+Open a new terminal afterwards if `PATH` was updated.
 
 ### From source (Python 3.11+, stdlib only)
 
@@ -32,12 +35,20 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
    #     s1539  2025  Dusk Beyond the End of the World
    ```
 
-3. Edit `~/.config/nekopull/config.toml` (Linux) or `%APPDATA%\nekopull\config.toml`
-   (Windows). The Windows installer can generate this file for you, or you can
-   copy `config.example.toml` from the install folder / checkout, or write:
+3. Add the show:
+
+   ```sh
+   nekopull add s1539 --fetch-title
+   ```
+
+   This creates `~/.config/nekopull/config.toml` (Linux) or
+   `%APPDATA%\nekopull\config.toml` (Windows) with default Transmission settings
+   if missing, or appends to an existing config. Alternatively, copy
+   `config.example.toml` or edit the file manually (see
+   [Where credentials live](#where-credentials-live) for `apikey`):
 
    ```toml
-   # apikey = "..."   # optional, see "Where credentials live"
+   # apikey = "..."   # optional
 
    [client]
    type = "transmission"
@@ -47,17 +58,21 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
    media_id = "s1539"  # Dusk Beyond the End of the World
    ```
 
-4. Check the setup and try a dry run (or `nekopull run` for a one-off poll):
+4. Check the setup, preview a poll, and run once (or see
+   [Running as a daemon](#running-as-a-daemon)):
 
    ```sh
    nekopull verify
    nekopull run --dry-run
+   nekopull run
    ```
 
 ## Running as a daemon
 
 `nekopull daemon` resolves the API key and client credentials once at start-up,
-keeps them in memory, and polls every `interval` (default `1d`).
+keeps them in memory, and polls every `interval` (default `1d`). If no shows are
+configured yet, it starts cleanly and sits idle watching `config.toml` until a
+show is added.
 
 ### Linux (systemd)
 
@@ -85,7 +100,8 @@ Logs go to `journalctl --user -u nekopull.service`.
 The Windows installer registers `nekopullw.exe daemon` to start at logon by
 default (run `nekopullw daemon` once to start it right away without logging off).
 When installed via `pip`, place a shortcut to `pythonw.exe -m nekopull daemon`
-(from your venv's `Scripts` folder if using one) in `shell:startup`.
+(from your venv's `Scripts` folder if using one) in your Startup folder
+(`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`).
 
 When running without a console (`nekopullw.exe` or `pythonw`), logs go
 automatically to `%LOCALAPPDATA%\nekopull\nekopull.log` (rotated at 1 MB,
@@ -94,16 +110,20 @@ keeping 3 backups).
 ### Config reloads
 
 Editing `config.toml` triggers a reload after 5 seconds and an immediate poll
-across all shows; `last_poll` still skips episodes older than the previous poll,
-so widening a filter only picks up older skipped episodes after `nekopull forget MEDIA_ID`.
-Stubbed credentials stay cached in memory; replacing a stub with a literal value
-updates the running daemon's cache, and `nekopull verify` or `nekopull run` moves
-it back into the keyring afterwards.
+across all shows (or leaves the daemon idle watching `config.toml` if no shows
+remain). Because later polls stop paging once they reach uploads older than the
+previous poll rather than filtering items on fetched pages, widening a filter
+only picks up older episodes from earlier pages after `nekopull forget MEDIA_ID`.
+Credentials already resolved from the keyring stay cached in memory; replacing a
+`"keyring"` placeholder in `config.toml` with a literal value updates the
+daemon's cache, and `nekopull verify` or `nekopull run` moves it back into the
+keyring afterwards (see [Where credentials live](#where-credentials-live)).
 
 ## Configuration
 
-Everything except `[[show]]` is optional. Override the default config or state
-paths with `--config` / `NEKOPULL_CONFIG` and `NEKOPULL_STATE`.
+Everything except `[[show]]` is optional. Override the default config path with
+`--config` / `NEKOPULL_CONFIG`; `NEKOPULL_STATE` sets the default state path
+when `state_path` is unset in `config.toml`.
 
 | key | default | meaning |
 | --- | --- | --- |
@@ -118,38 +138,44 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 | key | meaning |
 | --- | --- |
 | `media_id` | required; find it with `nekopull lookup` |
-| `title` | optional decorative display label shown by `nekopull list` until a poll records nekoBT's title (never used for filtering) |
+| `title` | optional display label shown by `nekopull list` until a poll records nekoBT's title (never used for filtering) |
 | `begin` | first episode to consider; e.g. `S03`, `S03E07`, `3x07` or an absolute number |
 
 ### `[defaults]`
 
 | key | default | meaning |
 | --- | --- | --- |
-| `levels` | any | sub levels to accept, e.g. `[2, 3]` |
-| `codec` | any | accepted codecs: `h264`, `h265`, `av1`, `vp9`, `mpeg2`, `xvid`, `wmv`, `vc1`; a string or a list |
-| `type` | any | release type, e.g. `web_dl`, `bd_remux`, `dvd_raw`; a string or a list |
-| `resolutions` | `["1080p"]` | accepted resolutions (`2160p`, `1440p`, `1080p`, `720p`, `576p`, `480p`), read from the title; `[]` accepts any |
-| `groups` | `[]` | canonical group names to prefer, case-insensitive, including joint releases (a preference, not a filter; find with `nekopull lookup MEDIA_ID`) |
+| `levels` | any | sub levels `0`–`3` (`0=official..3=fansub`); filter only, single integer or list; `[]` or unset accepts any |
+| `codec` | any | accepted codecs (`h264`, `h265`, `av1`, `vp9`, `mpeg2`, `xvid`, `wmv`, `vc1`); filter and preference order |
+| `type` | any | release types, e.g. `web_dl`, `bd_remux`, `dvd_raw` (more below); filter and preference order |
+| `resolutions` | `["1080p"]` | accepted resolutions (`2160p`, `1440p`, `1080p`, `720p`, `576p`, `480p`), read from the title; filter and preference order; `[]` accepts any |
+| `groups` | `[]` | canonical group names to prefer, case-insensitive, including joint releases (preference order only, never a filter; find with `nekopull lookup MEDIA_ID`) |
 | `batch` | `false` | accept season batches, tracked per season |
 | `private_magnet` | `true` | hand over your private magnet when available (falls back to public without `apikey`) |
 | `subdir` | `false` | download into a per-show subdirectory (`true`/`false` here; `[[show]]` also accepts a folder name) |
-| `audio` | `[]` | audio languages that must all be present, e.g. `["ja"]` |
-| `subs` | `[]` | subtitle languages, official or fansub, matching at least one |
-| `hardsub` | any | `true`/`false` to require the flag; unset accepts both |
+| `audio` | `[]` | audio languages that must all be present, e.g. `["ja"]` (filter only) |
+| `subs` | `[]` | subtitle languages, official or fansub, matching at least one (filter only) |
+| `hardsub` | any | `true`/`false` to require or reject hardsubs; unset accepts both |
 | `mtl` | any | same for machine-translated subtitles |
-| `otl` | any | same for "original translation" subtitles |
+| `otl` | any | same for `"original translation"` subtitles |
 
-One release is taken per episode. When several match, the order of preference is
-`groups`, then `resolutions`, then the highest accepted sub level (`-level`),
-then `type`, then `codec`. Except for `levels`, each list doubles as a
-preference order, so put the value you want first; anything still tied is the
-newest release in the feed.
+#### Selection and preference order
+
+One release is taken per episode. When several match, the tie-breaking order is
+`groups`, then `resolutions`, then the highest accepted sub level, then `type`,
+then `codec`; anything still tied is the newest release in the feed. Only
+`groups`, `resolutions`, `type`, and `codec` act as preference orders (put your
+preferred value first); `levels`, `audio`, and `subs` are filters only.
+
+All list keys (`levels`, `codec`, `type`, `resolutions`, `groups`, `audio`,
+`subs`) accept either a single value or a list. Setting any list key to `[]` on
+a `[[show]]` entry clears the inherited `[defaults]` list.
 
 Only episodes that have aired are taken. A release whose episode nekoBT has not
 mapped is accepted only up to the latest aired episode, so a mislabelled release
 (`S05E14` for a 12-episode season) or a pre-air stays out.
 
-**Sub levels** describe how much work went into the subtitles:
+#### Sub levels
 
 | level | meaning |
 | --- | --- |
@@ -158,29 +184,45 @@ mapped is accepted only up to the latest aired episode, so a mislabelled release
 | 2 | small-scale fansubs |
 | 3 | full-scale fansubs |
 
-Leave `levels` unset to accept any. Only listed levels are eligible, and an
-untagged release is skipped when the list is set.
+Leave `levels` unset or `[]` to accept any. Only listed levels are eligible, and
+an untagged release is skipped when the list is set.
 
-**`type`** is where the release came from rather than what is in it:
+#### Release types
+
+`type` matches where the release came from rather than what is in it:
 `web_dl`, `web_encode`, `web_mini`, `bd_disc`, `bd_mini`, `bd_encode`,
 `bd_remux`, `dvd_disc`, `dvd_raw`, `dvd_encode`, `tv_raw`, `tv_encode`, `vhs`,
 `laserdisc`, `hybrid`, `other`.
 
-**`audio` and `subs`** use nekoBT's language codes (`ja`, `en`, `fr-fr`,
-`zh-hans`, `es-419`, …) and are matched from the release's own language fields.
-`audio` requires *every* listed track — `["ja"]` accepts a dual-audio `ja,en`
-release, but not an English-only dub. `subs` requires *any* listed language in
-either the official or the fansub subtitle list, so a release whose English
-subtitles came from a fansub still matches. A bare code also accepts its
-regional variants (`zh` matches `zh-hans`), but `enm` (English (Weeb)) is its
-own code. An unknown language is a config error, and a release without the
-matching fields is skipped while the filter is set.
+#### Languages and flags
 
-`hardsub`, `mtl` and `otl` are on/off flags taken from the same fields: leave
-them unset to accept either value, or set `false` to reject those releases.
+`audio` and `subs` use nekoBT's language codes (`ja`, `en`, `fr-fr`, `zh-hans`,
+`es-419`, …) and are matched from the release's own language fields. `audio`
+requires *every* listed track — `["ja"]` accepts a dual-audio `ja,en` release,
+but not an English-only dub. `subs` requires *any* listed language in either the
+official or the fansub subtitle list, so a release whose English subtitles came
+from a fansub still matches. A bare code also accepts its regional variants
+(`zh` matches `zh-hans`), but `enm` (English (Weeb)) is its own code. An unknown
+language is a config error, and a release without the matching fields is skipped
+while the filter is set.
 
-`levels`, `codec` and `type` are passed to nekoBT's search API, so each page
-holds only matching releases.
+`hardsub`, `mtl`, and `otl` (`"original translation"`) are boolean filters taken
+from the same fields: leave them unset to accept either value, or set
+`true`/`false` to require or reject those releases.
+
+#### API filtering and paging
+
+`levels`, `codec`, `type`, and `batch = false` (when `batch` is `false`) are
+passed to nekoBT's search API, so each page holds only matching releases; the
+remaining filters apply locally.
+
+Releases are read newest-first, 100 at a time. The first poll for a show reads
+back to its first release; later polls stop paging once a page contains an
+upload older than the previous poll (items already on fetched pages are not
+filtered by poll time, so reuploads of old episodes are still seen, and an add
+that fails is retried on the next poll).
+
+#### Download folders
 
 `subdir` controls whether episodes go directly into the base directory
 (`false`) or into a subdirectory (`true` uses a filesystem-safe version of the
@@ -189,11 +231,6 @@ can also set `subdir = "Custom/Name"` using `/` separators (converted
 automatically on Windows) regardless of `[defaults].subdir`. The base directory
 comes from `[client].download_dir`, or from the torrent client's own default
 download directory when `download_dir` is unset.
-
-Releases are read newest-first, 100 at a time. The first poll for a show reads
-back to its first release; later polls read only back to the previous poll, so a
-normal poll costs one page. Paging follows upload time, which means a reupload
-of an old episode is seen, and an add that fails is retried on the next poll.
 
 ### `[client]`
 
@@ -204,9 +241,10 @@ of an old episode is seen, and an add that fails is retried on the next poll.
 | `username`, `password` | `""` | optional HTTP auth |
 | `download_dir` | unset | optional base download location passed to the client |
 
-To support another client, implement `version()`, `add(magnet, tags, download_dir=None)`,
-and optionally `default_download_dir()` in a `TorrentClient` subclass and
-register it in `CLIENTS`; nothing else changes.
+To support another client, define a `TorrentClient` subclass with `name = "..."`,
+implement `version()`, `add(magnet, tags, download_dir=None)`, and optionally
+`default_download_dir()`, and register `cls.name: cls` in `CLIENTS`; nothing
+else changes.
 
 ### Where credentials live
 
@@ -224,14 +262,17 @@ password = "keyring"
 
 Entries are stored as `service nekopull username <name>` in libsecret, or
 `nekopull/<name>` in Windows Credential Manager, where `<name>` is `apikey`,
-`client-username` or `client-password`. From then on the values are read back at
-start-up, so `config.toml` holds no secrets. Without a secret store the values
-stay in the file and are used as is; `--dry-run` never rewrites anything.
+`client-username`, or `client-password`. From then on the values are read back
+at start-up, so `config.toml` holds no secrets. Without a secret store the values
+stay in the file and are used as is; `--dry-run` never rewrites `config.toml`
+and does not create `state.db` if missing.
 
 Only `run` (not `--dry-run`), `verify`, and `daemon` resolve secrets.
-`run --dry-run`, `list`, `add`, `remove`, `edit`, and `forget` work with a locked keyring.
-Note that commands that rewrite `config.toml` (`add`, `remove`, `edit`, and
-credential migration) serialize clean TOML without preserving hand-written comments.
+`run --dry-run`, `lookup`, `list`, `add`, `remove`, `edit`, `forget`, and
+`completion` work with a locked keyring; `lookup` and `completion` also work
+without a config file (`add` creates one if missing). Commands that rewrite
+`config.toml` (`add`, `remove`, `edit`, and credential migration) serialize clean
+TOML without preserving hand-written comments.
 
 If the keyring is reset, nekopull names the missing entry — put a real value
 back in the file and `run`/`verify` will store it again.
@@ -241,18 +282,21 @@ back in the file and `run`/`verify` will store it again.
 | command | what it does |
 | --- | --- |
 | `nekopull run` | poll every show once, add new episodes |
-| `nekopull run --dry-run` | report only, add nothing |
+| `nekopull run --dry-run` | report only, add nothing (does not create `state.db` if missing) |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
-| `nekopull daemon` | poll continuously and watch the config (`--interval VALUE`, `--dry-run`) |
-| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, default 10), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
-| `nekopull list` | show the configured shows, one per line: `media_id`, title, overrides |
+| `nekopull daemon` | poll continuously and watch `config.toml` (`--interval VALUE`, `--dry-run`; idles with 0 shows) |
+| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, `>= 1`, default `10`), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
+| `nekopull list` | show configured shows, one per line: `media_id`, title, overrides (comma-separated lists, lowercase booleans, `S03` for season-only `begin`) |
 | `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
-| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (`--title`, `--fetch-title`, `--begin`, `--levels`, `--codec`, `--type`, `--resolutions`, `--groups`, `--audio`, `--subs`, `--batch`/`--no-batch`, `--private-magnet`/`--no-private-magnet`, `--hardsub`/`--no-hardsub`, `--mtl`/`--no-mtl`, `--otl`/`--no-otl`, `--subdir`, `--dry-run`) |
-| `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--all --fetch-title` populates every `title` in one write; `--unset KEY` removes keys back to defaults; same options as `add`) |
+| `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (`--title`, `--fetch-title`, `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
+| `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--all --fetch-title` populates every `title` in one write; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
-| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, `--dry-run`) |
-| `nekopull verify` | check the API key, nekoBT and the client |
+| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, repeatable, also accepts `3x09`; `--dry-run`) |
+| `nekopull verify` | check the API key, nekoBT, and the client (works with 0 shows) |
 | `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
+
+**`add` / `edit` flag conventions:** Filter and preference flags (`--levels`, `--codec`, `--type`, `--resolutions`, `--groups`, `--audio`, `--subs`) accept comma-separated values or repeated flags; boolean flags (`--hardsub`, `--mtl`, `--otl`, `--batch`, `--private-magnet`) have `--no-*` opposites, and `--subdir` accepts `true`, `false`, or a relative folder name.
+`edit --unset` takes comma-separated or repeatable keys (any `[[show]]` key except `media_id`, including hyphenated `private-magnet`).
 
 `forget` only touches nekopull's own state. The torrent stays in the client, so
 a forgotten episode comes back as `(duplicate)` unless you remove it there too.
@@ -262,6 +306,13 @@ catalogue again; `--episode` only narrows which episode records are removed.
 Global options go before the subcommand: `--config PATH`, `-v` / `--verbose`
 (debug logging), `--log-file PATH` (timestamped rotating logs at 1 MB),
 `--log-backups N` (default `3`), and `--version`.
+
+### Exit status
+
+- `0`: success
+- `1`: `lookup` matched nothing, `run` or `verify` failed an API/network/client/key check, or bulk `edit --fetch-title` failed on one or more shows
+- `2`: CLI usage error, configuration or file I/O error, or single-target `lookup`/`add`/`edit` API/network error
+- `130`: interrupted (`Ctrl-C`)
 
 ### Shell completion
 
@@ -282,20 +333,18 @@ if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out
 Add-Content $PROFILE 'nekopull completion powershell | Out-String | Invoke-Expression'
 ```
 
-Subcommands and their options complete, `--config` and `--log-file` complete
-file paths, `completion` offers `bash`/`zsh`/`powershell`, and `forget`, `--show`,
-and `list --episodes` complete the configured media ids. `--episode` completes
-the episodes already recorded for the show named earlier on the line, in both
-`--episode S03E09` and `--episode=S03E09` forms; `daemon --interval` offers
-`30m`/`1h`/`6h`/`1d`. Both zsh and PowerShell display the title nekoBT reports
-alongside each id (or the id alone if not polled yet).
-
-The generated bash and zsh scripts bake in the command and option tables, so
-regenerate them after upgrading (PowerShell generates on startup). Every shell
-queries `nekopull list` dynamically for show ids and episodes.
-
-Exit status: `0` success, `1` a lookup found nothing or a show/client operation
-failed, `2` configuration or API/network problem, `130` interrupted (`Ctrl-C`).
+Completions cover subcommands, options, file paths (`--config`, `--log-file`),
+`completion` shells (`bash`, `zsh`, `powershell`), `daemon --interval`
+(`30m`/`1h`/`6h`/`1d`), configured show ids (`run --show`, `list --episodes`,
+`remove`, `forget`, and `edit` unless `--all` is given), `forget --episode`
+(recorded episodes for the show named earlier on the line, in `--episode S03E09`
+and `--episode=S03E09` forms), and `add`/`edit` option values (`--levels` `0`–`3`,
+`--codec`, `--type`, `--resolutions` including `1440p`/`576p`, `--audio`/`--subs`
+language codes, `--subdir`, and `edit --unset` keys, including `--flag=` and
+comma-separated forms). Both `zsh` and PowerShell show nekoBT's reported title
+alongside each id, falling back to `[[show]].title` before the first poll; all
+shells query `nekopull list` dynamically, while bash and zsh bake in command
+and option tables (regenerate after upgrading; PowerShell generates on startup).
 
 ## Tests
 
