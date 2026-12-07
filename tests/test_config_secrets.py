@@ -164,19 +164,20 @@ class ConfigTest(unittest.TestCase):
             path = write_config(
                 tmp,
                 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nbegin = 55\n\n'
-                '[[show]]\nmedia_id = "s2"\nbegin = "3x07"\n',
+                '[[show]]\nmedia_id = "s2"\nbegin = "S03E07"\n',
             )
             config = load_config(path, migrate=False)
             self.assertEqual(config.shows[0].begin, 55)
             self.assertEqual(config.shows[1].begin, (3, 7))
 
     def test_invalid_begin_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_config(
-                tmp, 'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nbegin = "later"\n'
-            )
-            with self.assertRaises(ConfigError):
-                load_config(path, migrate=False)
+        for bad in ("later", "3x07"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = write_config(
+                    tmp, f'apikey = "k"\n\n[[show]]\nmedia_id = "s1"\nbegin = "{bad}"\n'
+                )
+                with self.assertRaises(ConfigError, msg=bad):
+                    load_config(path, migrate=False)
 
     def test_batch_key_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:

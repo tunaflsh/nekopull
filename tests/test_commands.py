@@ -350,7 +350,7 @@ class CommandsTest(unittest.TestCase):
     def test_forget_rejects_a_bad_episode_spec(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._config(tmp)
-            for bad in ("later", "S01E00", "S04E16-E01", "S01E01-S02E12", "S01,S02"):
+            for bad in ("later", "3x09", "S01E00", "S04E16-E01", "S01E01-S02E12", "S01,S02"):
                 options = SimpleNamespace(shows=["s1"], episode=[bad], dry_run=False)
                 with self.assertRaises(ConfigError, msg=bad):
                     nekopull.command_forget(config, options)

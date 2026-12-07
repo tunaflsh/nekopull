@@ -139,7 +139,7 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 | --- | --- |
 | `media_id` | required; find it with `nekopull lookup` |
 | `title` | optional display label shown by `nekopull list` until a poll records nekoBT's title (never used for filtering) |
-| `begin` | first episode to consider; e.g. `S03`, `S03E07`, `3x07` or an absolute number |
+| `begin` | first episode to consider; e.g. `S03`, `S03E07`, or an absolute number |
 
 ### `[defaults]`
 
@@ -291,7 +291,7 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
 | `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--fetch-title` or `--all --fetch-title` looks up `title` from nekoBT; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
-| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers matching torrents again (`--episode SPEC` matches exact specs like `S03E09`, `3x09`, `S04E01-E16`, or `S04` from `list --episodes`, repeatable; `--dry-run`) |
+| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers matching torrents again (`--episode SPEC` matches exact specs like `S03E09`, `S04E01-E16`, or `S04` from `list --episodes`, repeatable; `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT, and the client (works with 0 shows) |
 | `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
 

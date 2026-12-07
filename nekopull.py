@@ -916,23 +916,22 @@ def _as_list(value) -> list:
 
 
 _BEGIN_SEASON = re.compile(r"(?i)^\s*S(\d{1,2})(?:E(\d{1,3}))?\s*$")
-_BEGIN_CROSS = re.compile(r"(?i)^\s*(\d{1,2})x(\d{1,3})\s*$")
 _BEGIN_ABSOLUTE = re.compile(r"^\s*(\d{1,4})\s*$")
 
 
 def _begin_value(path: Path, where: str, value) -> tuple[int, int] | int | None:
-    """Parse ``begin``: ``S03``/``S03E07``/``3x07`` as a pair, or an absolute number."""
+    """Parse ``begin``: ``S03``/``S03E07`` as a pair, or an absolute number."""
     if value is None:
         return None
     text = str(value).strip()
-    match = _BEGIN_SEASON.match(text) or _BEGIN_CROSS.match(text)
+    match = _BEGIN_SEASON.match(text)
     if match:
         return int(match.group(1)), int(match.group(2) or 0)
     match = _BEGIN_ABSOLUTE.match(text)
     if match and not isinstance(value, float):
         return int(match.group(1))
     raise ConfigError(
-        f"{path}: {where} `begin` must be S03, S03E07, 3x07, or an absolute episode number"
+        f"{path}: {where} `begin` must be S03, S03E07, or an absolute episode number"
     )
 
 
@@ -3135,14 +3134,13 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
 
 _FORGET_SEASON_ONLY = re.compile(r"^S(\d+)$", re.IGNORECASE)
 _FORGET_RANGE = re.compile(r"^S(\d+)E(\d+)(?:-(?:S(\d+))?E?(\d+))?$", re.IGNORECASE)
-_FORGET_CROSS = re.compile(r"^(\d+)x(\d+)$", re.IGNORECASE)
 _FORGET_CONT = re.compile(r"^E(\d+)(?:-E?(\d+))?$", re.IGNORECASE)
 
 
 def _parse_forget_spec(spec: str) -> tuple[str, tuple[int, int] | None]:
     text = str(spec).strip()
     bad = ConfigError(
-        f"episode/pack spec must look like S03E09, 3x09, S04E01-E16, or S04 (got {spec!r})"
+        f"episode/pack spec must look like S03E09, S04E01-E16, or S04 (got {spec!r})"
     )
     if not text:
         raise bad
@@ -3171,14 +3169,6 @@ def _parse_forget_spec(spec: str) -> tuple[str, tuple[int, int] | None]:
                 pairs.extend((season, ep) for ep in range(start, end + 1))
             else:
                 pairs.append((season, start))
-            last_season = season
-            continue
-        m_cross = _FORGET_CROSS.fullmatch(part)
-        if m_cross:
-            season, ep = int(m_cross.group(1)), int(m_cross.group(2))
-            if ep <= 0:
-                raise bad
-            pairs.append((season, ep))
             last_season = season
             continue
         m_cont = _FORGET_CONT.fullmatch(part)
@@ -4540,7 +4530,7 @@ def _add_show_option_args(subparser: argparse.ArgumentParser) -> None:
         help="decorative display title (on add, overrides automatic nekoBT title lookup)",
     )
     subparser.add_argument(
-        "--begin", default=None, help="first episode to pull (e.g. S03, S03E07, 3x07, or 55)"
+        "--begin", default=None, help="first episode to pull (e.g. S03, S03E07, or 55)"
     )
     subparser.add_argument(
         "--levels",
