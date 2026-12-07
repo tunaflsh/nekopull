@@ -797,20 +797,21 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                 env["XDG_CONFIG_HOME"] = str(ps_home / ".config")
                 env["XDG_DATA_HOME"] = str(ps_home / ".local/share")
                 env["XDG_CACHE_HOME"] = str(ps_home / ".cache")
-            shells = []
+            shells: list[tuple[str, int]] = []
             for sh in candidates:
                 probe = subprocess.run(
-                    [sh, "-NoProfile", "-NonInteractive", "-Command", "Write-Output $PSVersionTable.PSVersion"],
+                    [sh, "-NoProfile", "-NonInteractive", "-Command", "Write-Output $PSVersionTable.PSVersion.Major"],
                     capture_output=True,
                     text=True,
                     env=env,
                     timeout=15,
                 )
-                if probe.returncode == 0 and probe.stdout.strip():
-                    shells.append(sh)
+                out = probe.stdout.strip()
+                if probe.returncode == 0 and out.isdigit():
+                    shells.append((sh, int(out)))
             if not shells:
                 self.skipTest("pwsh/powershell not installed")
-            for shell in shells:
+            for shell, major in shells:
                 proc = subprocess.run(
                     [shell, "-NoProfile", "-NonInteractive", "-Command", ps_test],
                     capture_output=True,
@@ -821,20 +822,23 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                 self.assertEqual(
                     proc.returncode,
                     0,
-                    msg=f"{shell} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+                    msg=f"{shell} (PS {major}) failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
                 )
                 data = json.loads(proc.stdout)
                 for subcmd in ("run", "daemon", "add", "remove", "edit", "forget", "completion"):
                     self.assertIn(subcmd, data["nekopull "]["texts"])
-                for flag in ("--config", "--log-file", "--log-backups", "--verbose", "-v", "--version"):
-                    self.assertIn(flag, data["nekopull -"]["texts"])
-                self.assertEqual(data["nekopull run --"]["texts"], ["--dry-run", "--show"])
+                if major >= 6:
+                    # Windows PowerShell 5.1 does not invoke -Native completers for tokens starting with '-'
+                    # (PowerShell/PowerShell#2912).
+                    for flag in ("--config", "--log-file", "--log-backups", "--verbose", "-v", "--version"):
+                        self.assertIn(flag, data["nekopull -"]["texts"])
+                    self.assertEqual(data["nekopull run --"]["texts"], ["--dry-run", "--show"])
+                    self.assertEqual(
+                        data["nekopull daemon --interval=1"]["texts"],
+                        ["--interval=1h", "--interval=1d"],
+                    )
                 self.assertEqual(
                     data["nekopull daemon --interval "]["texts"], ["30m", "1h", "6h", "1d"]
-                )
-                self.assertEqual(
-                    data["nekopull daemon --interval=1"]["texts"],
-                    ["--interval=1h", "--interval=1d"],
                 )
                 self.assertEqual(
                     data["nekopull completion "]["texts"], ["bash", "zsh", "powershell"]
@@ -848,8 +852,6 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                 )
                 ep_case = f"nekopull --config {cfg_quoted} forget s1 --episode "
                 self.assertEqual(data[ep_case]["texts"], ["S03E09"])
-                ep_eq_case = f"nekopull --config={cfg_quoted} forget s1 --episode=S03"
-                self.assertEqual(data[ep_eq_case]["texts"], ["--episode=S03E09"])
                 self.assertIn("title", data["nekopull edit s1 --unset "]["texts"])
                 rm_case = f"nekopull --config {cfg_quoted} remove "
                 self.assertEqual(data[rm_case]["texts"], ["s1", "s2"])
@@ -860,17 +862,20 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                 self.assertNotIn("4", data["nekopull add s1 --levels "]["texts"])
                 self.assertIn("en", data["nekopull add s1 --audio ja,e"]["texts"])
                 self.assertIn("enm", data["nekopull add s1 --audio ja,e"]["texts"])
-                self.assertIn("en", data["nekopull add s1 --audio=ja,"]["texts"])
-                self.assertNotIn("ja", data["nekopull add s1 --audio=ja,"]["texts"])
                 self.assertIn("en", data["nekopull add s1 --subs "]["texts"])
                 self.assertIn("ja", data["nekopull add s1 --subs "]["texts"])
                 edit_all_case = f"nekopull --config {cfg_quoted} edit --all "
                 self.assertNotIn("s1", data[edit_all_case]["texts"])
                 self.assertNotIn("s2", data[edit_all_case]["texts"])
-                self.assertIn(
-                    "private_magnet",
-                    data["nekopull edit s1 --unset=levels,p"]["texts"],
-                )
+                if major >= 6:
+                    ep_eq_case = f"nekopull --config={cfg_quoted} forget s1 --episode=S03"
+                    self.assertEqual(data[ep_eq_case]["texts"], ["--episode=S03E09"])
+                    self.assertIn("en", data["nekopull add s1 --audio=ja,"]["texts"])
+                    self.assertNotIn("ja", data["nekopull add s1 --audio=ja,"]["texts"])
+                    self.assertIn(
+                        "private_magnet",
+                        data["nekopull edit s1 --unset=levels,p"]["texts"],
+                    )
 
 
 if __name__ == "__main__":
