@@ -538,7 +538,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
             self.assertIn("private_magnet", sections["edit_unset_eq"])
             self.assertIn("--unset=levels,private_magnet", sections["edit_unset_csv"])
             self.assertEqual(sections["cfg_eq_show"], ["s1", "s2"])
-            self.assertEqual(sections["forget_ep"], ["S03E09"])
+            self.assertEqual(sections["forget_ep"], ["S03E09", "S04E01-E02"])
 
     @unittest.skipUnless(
         shutil.which("zsh") and sys.platform != "win32",
@@ -722,7 +722,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
 
                 ep_out = run_zsh_case("nekopull forget s1 --episode ", 9)
                 self.assertIn("S03E09", ep_out)
-                self.assertNotIn("S04", ep_out)
+                self.assertIn("S04E01-E02", ep_out)
                 self.assertNotIn("Part 1", ep_out)
             finally:
                 try:
@@ -899,7 +899,7 @@ run_case forget_ep 4 nekopull forget s1 --episode ""
                     data[show_case]["labels"], ["s1 -- Canonical One", "s2 -- Show Two"]
                 )
                 ep_case = f"nekopull --config {cfg_quoted} forget s1 --episode "
-                self.assertEqual(data[ep_case]["texts"], ["S03E09"])
+                self.assertEqual(data[ep_case]["texts"], ["S03E09", "S04E01-E02"])
                 self.assertIn("title", data["nekopull edit s1 --unset "]["texts"])
                 rm_case = f"nekopull --config {cfg_quoted} remove "
                 self.assertEqual(data[rm_case]["texts"], ["s1", "s2"])

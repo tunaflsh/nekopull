@@ -291,7 +291,7 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
 | `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--fetch-title` or `--all --fetch-title` looks up `title` from nekoBT; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
-| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers episodes again (`--episode S03E09`, repeatable, also accepts `3x09`; `--dry-run`) |
+| `nekopull forget MEDIA_ID ...` | drop recorded state so the next poll offers matching torrents again (`--episode SPEC` matches exact specs like `S03E09`, `3x09`, `S04E01-E16`, or `S04` from `list --episodes`, repeatable; `--dry-run`) |
 | `nekopull verify` | check the API key, nekoBT, and the client (works with 0 shows) |
 | `nekopull completion bash\|zsh\|powershell` | print a shell completion script |
 
@@ -299,9 +299,12 @@ back in the file and `run`/`verify` will store it again.
 `edit --unset` takes comma-separated or repeatable keys (any `[[show]]` key except `media_id`, including hyphenated `private-magnet`).
 
 `forget` only touches nekopull's own state. The torrent stays in the client, so
-a forgotten episode comes back as `(duplicate)` unless you remove it there too.
-It always clears the show's last-poll time, so the next run reads the whole
-catalogue again; `--episode` only narrows which episode records are removed.
+a forgotten episode or pack comes back as `(duplicate)` unless you remove it
+there too. Forgetting a whole show or a matched release clears the show's
+last-poll time so the next run reads the catalogue again; `--episode SPEC`
+matches exact grabbed releases from `list --episodes`, so forgetting an
+episode inside a pack is a no-op unless you name the pack's own spec (e.g.
+`S04E01-E16`).
 
 Global options go before the subcommand: `--config PATH`, `-v` / `--verbose`
 (debug logging), `--log-file PATH` (timestamped rotating logs at 1 MB),
@@ -337,8 +340,8 @@ Completions cover subcommands, options, file paths (`--config`, `--log-file`),
 `completion` shells (`bash`, `zsh`, `powershell`), `daemon --interval`
 (`30m`/`1h`/`6h`/`1d`), configured show ids (`run --show`, `list --episodes`,
 `remove`, `forget`, and `edit` unless `--all` is given), `forget --episode`
-(recorded episodes for the show named earlier on the line, in `--episode S03E09`
-and `--episode=S03E09` forms), and `add`/`edit` option values (`--levels` `0`–`3`,
+(recorded episode and pack specs for the show named earlier on the line, in
+`--episode SPEC` and `--episode=SPEC` forms), and `add`/`edit` option values (`--levels` `0`–`3`,
 `--codec`, `--type`, `--resolutions` including `1440p`/`576p`, `--audio`/`--subs`
 language codes, `--subdir`, and `edit --unset` keys, including `--flag=` and
 comma-separated forms). Both `zsh` and PowerShell show nekoBT's reported title

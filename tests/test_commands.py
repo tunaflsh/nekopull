@@ -220,6 +220,17 @@ class CommandsTest(unittest.TestCase):
                         title="Season 5 Batch",
                     ),
                 )
+                state.record(
+                    "s1",
+                    make_release(
+                        season=1,
+                        episode=0,
+                        batch=True,
+                        infohash="p3",
+                        title="Dual Season Batch",
+                        covered_episodes=((1, 1), (1, 2), (2, 1), (2, 2)),
+                    ),
+                )
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
                 code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
@@ -227,10 +238,11 @@ class CommandsTest(unittest.TestCase):
             self.assertEqual(
                 buffer.getvalue().splitlines(),
                 [
+                    "S01E01-E02,S02E01-E02\tDual Season Batch",
                     "S03E07\tEp Seven",
                     "S03E09\tEp Nine",
                     "S04E01-E16\tSeason 4 Part 1",
-                    "S05 (pack)\tSeason 5 Batch",
+                    "S05\tSeason 5 Batch",
                 ],
             )
 
@@ -240,16 +252,17 @@ class CommandsTest(unittest.TestCase):
                 code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
             self.assertEqual(code, 0)
             tty_lines = tty_buf.getvalue().splitlines()
-            self.assertEqual(tty_lines[0], "S03E07\tEp Seven")
+            self.assertEqual(tty_lines[0], "S01E01-E02,S02E01-E02\tDual Season Batch")
+            self.assertEqual(tty_lines[1], "S03E07\tEp Seven")
             self.assertEqual(
-                tty_lines[1],
+                tty_lines[2],
                 "S03E09\t\x1b]8;;https://nekobt.to/torrents/9\x1b\\Ep Nine\x1b]8;;\x1b\\",
             )
             self.assertEqual(
-                tty_lines[2],
+                tty_lines[3],
                 "S04E01-E16\t\x1b]8;;https://nekobt.to/torrents/41\x1b\\Season 4 Part 1\x1b]8;;\x1b\\",
             )
-            self.assertEqual(tty_lines[3], "S05 (pack)\tSeason 5 Batch")
+            self.assertEqual(tty_lines[4], "S05\tSeason 5 Batch")
 
     def test_list_episodes_never_creates_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,12 +350,72 @@ class CommandsTest(unittest.TestCase):
     def test_forget_rejects_a_bad_episode_spec(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._config(tmp)
-            options = SimpleNamespace(shows=["s1"], episode=["later"], dry_run=False)
-            with self.assertRaises(ConfigError):
-                nekopull.command_forget(config, options)
-            options = SimpleNamespace(shows=["s1"], episode=["S01"], dry_run=False)
-            with self.assertRaises(ConfigError):
-                nekopull.command_forget(config, options)
+            for bad in ("later", "S01E00", "S04E16-E01", "S01E01-S02E12", "S01,S02"):
+                options = SimpleNamespace(shows=["s1"], episode=[bad], dry_run=False)
+                with self.assertRaises(ConfigError, msg=bad):
+                    nekopull.command_forget(config, options)
+
+    def test_forget_pack_spec_and_middle_episode_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            with State(config.state_path) as state:
+                state.record(
+                    "s1",
+                    make_release(
+                        season=4,
+                        episode=0,
+                        batch=True,
+                        infohash="pack4",
+                        title="Show S04 Part 1",
+                        covered_episodes=tuple((4, e) for e in range(1, 17)),
+                    ),
+                )
+                state.record("s1", make_release(season=4, episode=17, infohash="ep17", title="Show S04E17"))
+                state.record("s1", make_release(season=5, episode=0, batch=True, infohash="pack5", title="Show S05 Batch"))
+                state.mark_polled("s1", 9999)
+
+            # Forgetting a single episode covered by a pack is a no-op and preserves poll marker
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(
+                    nekopull.command_forget(config, SimpleNamespace(shows=["s1"], episode=["S04E05"], dry_run=False)),
+                    0,
+                )
+            self.assertIn("s1 S04E05: no recorded grab (covered by pack S04E01-E16)", buf.getvalue())
+            with State(config.state_path, readonly=True) as state:
+                self.assertTrue(state.has_episode("s1", 4, 5))
+                self.assertEqual(state.last_poll("s1"), 9999)
+
+            # Shorthand pack spec forgets the exact mapped pack and keeps S04E17 + S05
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                self.assertEqual(
+                    nekopull.command_forget(config, SimpleNamespace(shows=["s1"], episode=["s4e1-16"], dry_run=False)),
+                    0,
+                )
+            self.assertIn("forgot s1 S04E01-E16", buf2.getvalue())
+            with State(config.state_path, readonly=True) as state:
+                self.assertFalse(state.has_episode("s1", 4, 5))
+                self.assertTrue(state.has_episode("s1", 4, 17))
+                self.assertEqual(
+                    [label for label, *_ in state.episode_details("s1")],
+                    ["S04E17", "S05"],
+                )
+                self.assertIsNone(state.last_poll("s1"))
+
+            # Unmapped pack spec S05 drops only the unmapped pack
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                self.assertEqual(
+                    nekopull.command_forget(config, SimpleNamespace(shows=["s1"], episode=["S05"], dry_run=False)),
+                    0,
+                )
+            self.assertIn("forgot s1 S05", buf3.getvalue())
+            with State(config.state_path, readonly=True) as state:
+                self.assertEqual(
+                    [label for label, *_ in state.episode_details("s1")],
+                    ["S04E17"],
+                )
 
     def test_forget_needs_no_keyring(self):
         with tempfile.TemporaryDirectory() as tmp:

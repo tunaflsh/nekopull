@@ -126,17 +126,37 @@ class Release:
         return (self.season, self.episode)
 
 
+def _merge_intervals(
+    pairs: list[tuple[int, int]] | tuple[tuple[int, int], ...] | set[tuple[int, int]],
+) -> list[tuple[int, int, int]]:
+    ordered = sorted({(season, ep) for season, ep in pairs if ep > 0})
+    intervals: list[tuple[int, int, int]] = []
+    for season, ep in ordered:
+        if intervals and intervals[-1][0] == season and ep == intervals[-1][2] + 1:
+            s, lo, _ = intervals[-1]
+            intervals[-1] = (s, lo, ep)
+        else:
+            intervals.append((season, ep, ep))
+    return intervals
+
+
+def _intervals_contain(
+    intervals: list[tuple[int, int, int]], season: int, episode: int
+) -> bool:
+    return any(s == season and lo <= episode <= hi for s, lo, hi in intervals)
+
+
 def _format_episode_span(
-    pairs: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+    pairs: list[tuple[int, int]] | tuple[tuple[int, int], ...] | set[tuple[int, int]],
     fallback_season: int,
 ) -> str:
-    ordered = sorted(set(pairs))
-    if not ordered:
-        return f"S{fallback_season:02d} (pack)"
-    (s0, e0), (s1, e1) = ordered[0], ordered[-1]
-    if s0 == s1:
-        return f"S{s0:02d}E{e0:02d}" if e0 == e1 else f"S{s0:02d}E{e0:02d}-E{e1:02d}"
-    return f"S{s0:02d}E{e0:02d}-S{s1:02d}E{e1:02d}"
+    intervals = _merge_intervals(pairs)
+    if not intervals:
+        return f"S{fallback_season:02d}"
+    return ",".join(
+        f"S{s:02d}E{lo:02d}" if lo == hi else f"S{s:02d}E{lo:02d}-E{hi:02d}"
+        for s, lo, hi in intervals
+    )
 
 
 # nekoBT's video codec ids, taken from the site's own enum (the frontend bundle
@@ -1789,8 +1809,8 @@ class State:
         )
         self._connection.commit()
 
-    def forget(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
-        """Drop recorded releases for a show, or for one episode of it."""
+    def forget(self, media_id: str, episode: str | tuple[int, int] | None = None) -> int:
+        """Drop recorded releases for a show, or for one exact episode/pack spec."""
         has_ep_table = self._has_grabbed_episodes_table()
         if episode is None:
             cursor = self._connection.execute(
@@ -1802,19 +1822,26 @@ class State:
                 )
             self._connection.commit()
             return cursor.rowcount
+        target = _normalize_state_spec(episode)
+        hashes = [
+            infohash
+            for infohash, spec, *_ in self._grabbed_specs(media_id)
+            if spec == target
+        ]
+        if not hashes:
+            return 0
+        placeholders = ",".join("?" for _ in hashes)
         cursor = self._connection.execute(
-            "DELETE FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
-            (media_id, episode[0], episode[1]),
+            f"DELETE FROM grabbed WHERE media_id = ? AND infohash IN ({placeholders})",
+            (media_id, *hashes),
         )
-        ep_deleted = 0
         if has_ep_table:
-            ep_cursor = self._connection.execute(
-                "DELETE FROM grabbed_episodes WHERE media_id = ? AND season = ? AND episode = ?",
-                (media_id, episode[0], episode[1]),
+            self._connection.execute(
+                f"DELETE FROM grabbed_episodes WHERE media_id = ? AND infohash IN ({placeholders})",
+                (media_id, *hashes),
             )
-            ep_deleted = ep_cursor.rowcount
         self._connection.commit()
-        return max(cursor.rowcount, ep_deleted)
+        return cursor.rowcount
 
     def reset_poll(self, media_id: str) -> None:
         """Forget when the show was last polled, so the next poll reads it all."""
@@ -1833,27 +1860,14 @@ class State:
         rows = self._connection.execute("SELECT media_id, title FROM media").fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def count(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
+    def count(self, media_id: str, episode: str | tuple[int, int] | None = None) -> int:
         if episode is None:
             row = self._connection.execute(
                 "SELECT COUNT(*) FROM grabbed WHERE media_id = ?", (media_id,)
             ).fetchone()
             return row[0] if row else 0
-        if self._has_grabbed_episodes_table():
-            row = self._connection.execute(
-                "SELECT COUNT(*) FROM ("
-                " SELECT infohash FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?"
-                " UNION"
-                " SELECT infohash FROM grabbed_episodes WHERE media_id = ? AND season = ? AND episode = ?"
-                ")",
-                (media_id, episode[0], episode[1], media_id, episode[0], episode[1]),
-            ).fetchone()
-            return row[0] if row else 0
-        row = self._connection.execute(
-            "SELECT COUNT(*) FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
-            (media_id, episode[0], episode[1]),
-        ).fetchone()
-        return row[0] if row else 0
+        target = _normalize_state_spec(episode)
+        return sum(1 for _ih, spec, *_ in self._grabbed_specs(media_id) if spec == target)
 
     def episodes(self, media_id: str) -> list[tuple[int, int]]:
         """Recorded episodes of a show, oldest first, packs excluded."""
@@ -1864,8 +1878,10 @@ class State:
         ).fetchall()
         return [(row[0], row[1]) for row in rows]
 
-    def episode_details(self, media_id: str) -> list[tuple[str, int, int, str, str]]:
-        """Recorded episodes and packs of a show: (label, season, episode, title, url)."""
+    def _grabbed_specs(
+        self, media_id: str
+    ) -> list[tuple[str, str, int, int, str, str]]:
+        """Grabbed rows with canonical specs: (infohash, spec, season, episode, title, url)."""
         has_url = self._has_url_column()
         has_ep_table = self._has_grabbed_episodes_table()
         select_url = "url" if has_url else "''"
@@ -1881,19 +1897,65 @@ class State:
                 (media_id,),
             ).fetchall():
                 covered_by_hash.setdefault(infohash, []).append((season, episode))
-        items: list[tuple[tuple[int, int, int, str, str], tuple[str, int, int, str, str]]] = []
+        items: list[tuple[tuple[int, int, int, str, str], tuple[str, str, int, int, str, str]]] = []
         for infohash, season, episode, title, url in rows:
             if episode > 0:
-                label = f"S{season:02d}E{episode:02d}"
+                spec = f"S{season:02d}E{episode:02d}"
                 sort_key = (season, episode, 0, title, infohash)
             else:
                 pairs = covered_by_hash.get(infohash, [])
-                label = _format_episode_span(pairs, season)
+                spec = _format_episode_span(pairs, season)
                 first_s, first_e = pairs[0] if pairs else (season, 0)
                 sort_key = (first_s, first_e, -1, title, infohash)
-            items.append((sort_key, (label, season, episode, title, url or "")))
+            items.append((sort_key, (infohash, spec, season, episode, title, url or "")))
         items.sort(key=lambda entry: entry[0])
         return [entry[1] for entry in items]
+
+    def episode_details(self, media_id: str) -> list[tuple[str, int, int, str, str]]:
+        """Recorded episodes and packs of a show: (label, season, episode, title, url)."""
+        return [
+            (spec, season, episode, title, url)
+            for _ih, spec, season, episode, title, url in self._grabbed_specs(media_id)
+        ]
+
+    def covering_packs(self, media_id: str, season: int, episode: int) -> list[str]:
+        """Canonical specs of grabbed packs whose coverage includes (season, episode)."""
+        if episode <= 0 or not self._has_grabbed_episodes_table():
+            return []
+        pack_hashes = {
+            row[0]
+            for row in self._connection.execute(
+                "SELECT ge.infohash FROM grabbed_episodes ge"
+                " JOIN grabbed g ON g.infohash = ge.infohash"
+                " WHERE ge.media_id = ? AND ge.season = ? AND ge.episode = ? AND g.episode = 0",
+                (media_id, season, episode),
+            ).fetchall()
+        }
+        if not pack_hashes:
+            return []
+        return [
+            spec
+            for infohash, spec, *_ in self._grabbed_specs(media_id)
+            if infohash in pack_hashes
+        ]
+
+    def covered_intervals(self, media_id: str) -> list[tuple[int, int, int]]:
+        """Canonical merged (season, start_ep, end_ep) intervals across grabbed releases."""
+        pairs = set(
+            self._connection.execute(
+                "SELECT season, episode FROM grabbed WHERE media_id = ? AND episode > 0",
+                (media_id,),
+            ).fetchall()
+        )
+        if self._has_grabbed_episodes_table():
+            pairs.update(
+                self._connection.execute(
+                    "SELECT season, episode FROM grabbed_episodes"
+                    " WHERE media_id = ? AND episode > 0",
+                    (media_id,),
+                ).fetchall()
+            )
+        return _merge_intervals(pairs)
 
     def has_episode(self, media_id: str, season: int, episode: int) -> bool:
         row = self._connection.execute(
@@ -2212,7 +2274,15 @@ def select(
             single_candidates.setdefault(release.episode_key, []).append(release)
 
     chosen: list[Release] = []
-    covered_this_run: set[tuple[int, int]] = set()
+    state_intervals = (
+        state.covered_intervals(media_id) if (state is not None and media_id) else []
+    )
+    run_intervals: list[tuple[int, int, int]] = []
+    existing_specs = (
+        {spec for _ih, spec, *_ in state._grabbed_specs(media_id)}
+        if (state is not None and media_id)
+        else set()
+    )
 
     pack_entries: list[
         tuple[tuple, Release, tuple[int, int, tuple[tuple[int, int], ...]], list[Release]]
@@ -2243,8 +2313,8 @@ def select(
             continue
         if covered:
             if any(
-                pair in covered_this_run
-                or (state is not None and bool(media_id) and state.has_episode(media_id, pair[0], pair[1]))
+                _intervals_contain(run_intervals, pair[0], pair[1])
+                or _intervals_contain(state_intervals, pair[0], pair[1])
                 for pair in covered
             ):
                 LOG.debug(
@@ -2254,7 +2324,7 @@ def select(
                     len(group),
                 )
                 continue
-        elif state is not None and media_id and state.has_episode(media_id, season, 0):
+        elif span in existing_specs:
             LOG.debug(
                 "%s: skipped %s (%d candidate(s)): episode already in state",
                 prefix,
@@ -2286,11 +2356,20 @@ def select(
                         f" {candidate.url}" if candidate.url else "",
                     )
         chosen.append(best)
-        covered_this_run.update(covered)
+        if covered:
+            covered_pairs = {
+                (s, e)
+                for s, lo, hi in run_intervals
+                for e in range(lo, hi + 1)
+            }
+            covered_pairs.update(covered)
+            run_intervals = _merge_intervals(covered_pairs)
+        else:
+            existing_specs.add(span)
 
     for key in sorted(single_candidates):
         group = single_candidates[key]
-        if key in covered_this_run:
+        if _intervals_contain(run_intervals, key[0], key[1]):
             LOG.debug(
                 "%s: skipped S%02dE%02d (%d candidate(s)): covered by selected pack",
                 prefix,
@@ -2299,7 +2378,7 @@ def select(
                 len(group),
             )
             continue
-        if state is not None and media_id and state.has_episode(media_id, key[0], key[1]):
+        if _intervals_contain(state_intervals, key[0], key[1]):
             LOG.debug(
                 "%s: skipped S%02dE%02d (%d candidate(s)): episode already in state",
                 prefix,
@@ -3054,17 +3133,80 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
     return 0
 
 
-def _forget_episode(spec: str) -> tuple[int, int]:
+_FORGET_SEASON_ONLY = re.compile(r"^S(\d+)$", re.IGNORECASE)
+_FORGET_RANGE = re.compile(r"^S(\d+)E(\d+)(?:-(?:S(\d+))?E?(\d+))?$", re.IGNORECASE)
+_FORGET_CROSS = re.compile(r"^(\d+)x(\d+)$", re.IGNORECASE)
+_FORGET_CONT = re.compile(r"^E(\d+)(?:-E?(\d+))?$", re.IGNORECASE)
+
+
+def _parse_forget_spec(spec: str) -> tuple[str, tuple[int, int] | None]:
     text = str(spec).strip()
-    match = _BEGIN_SEASON.match(text) or _BEGIN_CROSS.match(text)
-    if not match or match.group(2) is None:
-        raise ConfigError(f"episode must look like S03E09 or 3x09 (got {spec!r})")
-    return int(match.group(1)), int(match.group(2))
+    bad = ConfigError(
+        f"episode/pack spec must look like S03E09, 3x09, S04E01-E16, or S04 (got {spec!r})"
+    )
+    if not text:
+        raise bad
+    season_only = _FORGET_SEASON_ONLY.fullmatch(text)
+    if season_only:
+        return f"S{int(season_only.group(1)):02d}", None
+
+    last_season: int | None = None
+    pairs: list[tuple[int, int]] = []
+    for raw_part in text.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise bad
+        m_range = _FORGET_RANGE.fullmatch(part)
+        if m_range:
+            season = int(m_range.group(1))
+            start = int(m_range.group(2))
+            if start <= 0:
+                raise bad
+            if m_range.group(4) is not None:
+                if m_range.group(3) is not None and int(m_range.group(3)) != season:
+                    raise bad
+                end = int(m_range.group(4))
+                if end < start:
+                    raise bad
+                pairs.extend((season, ep) for ep in range(start, end + 1))
+            else:
+                pairs.append((season, start))
+            last_season = season
+            continue
+        m_cross = _FORGET_CROSS.fullmatch(part)
+        if m_cross:
+            season, ep = int(m_cross.group(1)), int(m_cross.group(2))
+            if ep <= 0:
+                raise bad
+            pairs.append((season, ep))
+            last_season = season
+            continue
+        m_cont = _FORGET_CONT.fullmatch(part)
+        if m_cont and last_season is not None:
+            start = int(m_cont.group(1))
+            end = int(m_cont.group(2)) if m_cont.group(2) is not None else start
+            if start <= 0 or end < start:
+                raise bad
+            pairs.extend((last_season, ep) for ep in range(start, end + 1))
+            continue
+        raise bad
+
+    canonical = _format_episode_span(pairs, 0)
+    unique = set(pairs)
+    single_pair = next(iter(unique)) if len(unique) == 1 else None
+    return canonical, single_pair
+
+
+def _normalize_state_spec(spec: str | tuple[int, int]) -> str:
+    if isinstance(spec, tuple):
+        season, episode = spec
+        return f"S{season:02d}" if episode == 0 else f"S{season:02d}E{episode:02d}"
+    return _parse_forget_spec(spec)[0]
 
 
 def command_forget(config: Config, options: argparse.Namespace) -> int:
     """Drop recorded state so the next poll offers the episodes again."""
-    episodes = [_forget_episode(spec) for spec in options.episode or []]
+    parsed_specs = [_parse_forget_spec(spec) for spec in options.episode or []]
     by_lower = {show.media_id.lower(): show.media_id for show in config.shows}
     verb = "would forget" if options.dry_run else "forgot"
     poll_note = "last-poll time would be cleared" if options.dry_run else "last-poll time cleared"
@@ -3078,19 +3220,28 @@ def command_forget(config: Config, options: argparse.Namespace) -> int:
             canonical = by_lower.get(raw_id.lower())
             media_id = canonical or raw_id
             note = "" if canonical is not None else " (not in the config)"
-            if episodes:
-                for episode in episodes:
+            if parsed_specs:
+                for spec, single_pair in parsed_specs:
                     if options.dry_run:
-                        removed = state.count(media_id, episode) if state is not None else 0
+                        removed = state.count(media_id, spec) if state is not None else 0
                     else:
                         assert state is not None
-                        removed = state.forget(media_id, episode)
-                        state.reset_poll(media_id)
-                    label = f"{media_id} S{episode[0]:02d}E{episode[1]:02d}"
+                        removed = state.forget(media_id, spec)
+                        if removed:
+                            state.reset_poll(media_id)
+                    label = f"{media_id} {spec}"
                     if removed:
                         print(f"{verb} {label}{note}")
                     else:
-                        print(f"{label}: no recorded grab{note}")
+                        packs = (
+                            state.covering_packs(media_id, single_pair[0], single_pair[1])
+                            if single_pair is not None and state is not None
+                            else []
+                        )
+                        if packs:
+                            print(f"{label}: no recorded grab{note} (covered by pack {', '.join(packs)})")
+                        else:
+                            print(f"{label}: no recorded grab{note}")
                 continue
             if options.dry_run:
                 removed = state.count(media_id) if state is not None else 0
@@ -3656,7 +3807,7 @@ _nekopull_episodes() {
     local show
     show="$(_nekopull_show_arg)"
     [[ -n "$show" ]] || return 0
-    _nekopull_list --episodes "$show" | awk -F'\t' '$1 ~ /^S[0-9][0-9]+E[0-9][0-9]+$/ { print $1 }'
+    _nekopull_list --episodes "$show" | cut -f1
 }
 
 _nekopull_show_arg() {
@@ -3866,7 +4017,7 @@ _nekopull_episodes() {
     local show
     show="$(_nekopull_show_arg)"
     [[ -n $show ]] || return 0
-    _nekopull_list --episodes $show | awk -F'\t' '$1 ~ /^S[0-9][0-9]+E[0-9][0-9]+$/ { print $1 }'
+    _nekopull_list --episodes $show | cut -f1
 }
 
 _nekopull_show_arg() {
@@ -3951,7 +4102,7 @@ _nekopull() {
                 compadd -a ids
             fi
         else
-            _message 'episode, e.g. S03E09'
+            _message 'episode or pack spec, e.g. S03E09 or S04E01-E16'
         fi
         return
     fi
@@ -4169,7 +4320,7 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
             if (-not $line) { continue }
             $parts = $line -split "`t", 2
             $ep = $parts[0]
-            if ($ep -notmatch '^S\d{2,}E\d{2,}$') { continue }
+            if (-not $ep) { continue }
             $title = if ($parts.Count -gt 1 -and $parts[1]) { $parts[1] } else { $ep }
             $text = "$EqPrefix$ep"
             if ($text -like "$wordToComplete*") {
@@ -4565,8 +4716,8 @@ def build_parser() -> argparse.ArgumentParser:
     forget.add_argument(
         "--episode",
         action="append",
-        metavar="S03E09",
-        help="forget one episode instead of the whole show (repeatable)",
+        metavar="SPEC",
+        help="forget one recorded episode or pack spec, e.g. S03E09, S04E01-E16, S04 (repeatable)",
     )
     forget.add_argument("--dry-run", action="store_true", help="report without changing state")
     forget.set_defaults(func=command_forget)

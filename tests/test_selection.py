@@ -419,10 +419,77 @@ class SelectTest(unittest.TestCase):
                     url="https://nekobt.to/torrents/888",
                 )
                 rw.record("s1", pack)
-                self.assertEqual(rw.count("s1", (4, 5)), 1)
-                self.assertEqual(rw.forget("s1", (4, 5)), 1)
+                # Forgetting a middle/covered episode inside a pack is a strict no-op.
+                self.assertEqual(rw.count("s1", "S04E05"), 0)
+                self.assertEqual(rw.forget("s1", "S04E05"), 0)
+                self.assertTrue(rw.has_episode("s1", 4, 5))
+                self.assertEqual(rw.covering_packs("s1", 4, 5), ["S04E01-E02,S04E05"])
+                # Forgetting the exact canonical pack spec removes both grabbed & grabbed_episodes.
+                self.assertEqual(rw.count("s1", "S04E01-E02,S04E05"), 1)
+                self.assertEqual(rw.forget("s1", "S04E01-E02,S04E05"), 1)
+                self.assertFalse(rw.has_episode("s1", 4, 1))
+                self.assertFalse(rw.has_episode("s1", 4, 2))
                 self.assertFalse(rw.has_episode("s1", 4, 5))
-                self.assertTrue(rw.has_episode("s1", 4, 1))
+                self.assertEqual(
+                    rw.episode_details("s1"),
+                    [("S03E09", 3, 9, "Show S03E09", "https://nekobt.to/torrents/555")],
+                )
+
+    def test_select_compares_against_canonical_merged_intervals_and_pulls_gaps(self):
+        settings = Defaults(resolutions=["1080p"], allow_batch=True)
+        part1 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p1hash",
+            title="S04 Part 1",
+            covered_episodes=tuple((4, e) for e in range(1, 17)),
+        )
+        ep18 = make_release(season=4, episode=18, infohash="ep18", title="S04E18")
+        ep29 = make_release(season=4, episode=29, infohash="ep29", title="S04E29")
+        part2 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p2hash",
+            title="S04 Part 2",
+            covered_episodes=tuple((4, e) for e in range(17, 29)),
+        )
+        unmapped_s4 = make_release(season=4, episode=0, batch=True, infohash="unmap4", title="S04 Unmapped")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with State(Path(tmp) / "state.db") as state:
+                state.record("s824", part1)
+                state.record("s824", ep18)
+                self.assertEqual(state.covered_intervals("s824"), [(4, 1, 16), (4, 18, 18)])
+
+                feed = [make_release(season=4, episode=e, infohash=f"e{e}") for e in range(1, 21)]
+                picks = select(feed, settings, media_id="s824", state=state)
+                self.assertEqual([r.episode for r in picks], [17, 19, 20])
+
+                # Unmapped S04 pack does not collide with mapped S04E01-E16, only with another S04 unmapped pack
+                self.assertEqual(
+                    [r.infohash for r in select([unmapped_s4], settings, media_id="s824", state=state)],
+                    ["unmap4"],
+                )
+                state.record("s824", unmapped_s4)
+                self.assertEqual(select([unmapped_s4], settings, media_id="s824", state=state), [])
+                self.assertEqual(state.forget("s824", "S04"), 1)
+                self.assertEqual(state.count("s824", "S04"), 0)
+
+                # Forgetting Part 1 re-opens E01..E16, while Part 2 in state stays untouched
+                state.forget("s824", "S04E18")
+                state.record("s824", ep29)
+                self.assertEqual(
+                    [r.infohash for r in select([part2], settings, media_id="s824", state=state)],
+                    ["p2hash"],
+                )
+                state.record("s824", part2)
+                self.assertEqual(state.covered_intervals("s824"), [(4, 1, 29)])
+                self.assertEqual(state.forget("s824", "S04E01-E16"), 1)
+                self.assertEqual(state.covered_intervals("s824"), [(4, 17, 29)])
+                picks_after_forget = select([part1, part2], settings, media_id="s824", state=state)
+                self.assertEqual([r.infohash for r in picks_after_forget], ["p1hash"])
 
 
 if __name__ == "__main__":
