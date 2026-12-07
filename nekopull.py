@@ -41,6 +41,7 @@ JSON_SEARCH_URL = "https://nekobt.to/api/v1/torrents/search"
 MEDIA_URL = "https://nekobt.to/media"
 GROUPS_URL = "https://nekobt.to/groups"
 TORRENT_URL = "https://nekobt.to/torrents"
+WEB_SEARCH_URL = "https://nekobt.to/search"
 
 # A safety net, not a real limit: a long show with many groups can need a few
 # dozen pages. With a poll marker a normal poll fetches one.
@@ -118,10 +119,24 @@ class Release:
     otl: bool = False
     episode_source: str = ""
     url: str = ""
+    covered_episodes: tuple[tuple[int, int], ...] = ()
 
     @property
     def episode_key(self) -> tuple[int, int]:
         return (self.season, self.episode)
+
+
+def _format_episode_span(
+    pairs: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+    fallback_season: int,
+) -> str:
+    ordered = sorted(set(pairs))
+    if not ordered:
+        return f"S{fallback_season:02d} (pack)"
+    (s0, e0), (s1, e1) = ordered[0], ordered[-1]
+    if s0 == s1:
+        return f"S{s0:02d}E{e0:02d}" if e0 == e1 else f"S{s0:02d}E{e0:02d}-E{e1:02d}"
+    return f"S{s0:02d}E{e0:02d}-S{s1:02d}E{e1:02d}"
 
 
 # nekoBT's video codec ids, taken from the site's own enum (the frontend bundle
@@ -302,6 +317,7 @@ def release_from_item(
     ]
     absolute = None
     aired = True
+    covered_episodes: tuple[tuple[int, int], ...] = ()
     if len(mapped) == 1:
         season = int(mapped[0].get("season") or 0)
         episode = int(mapped[0].get("episode") or 0)
@@ -309,8 +325,21 @@ def release_from_item(
         aired = _aired(mapped[0], now)
         episode_source = "mapped"
     elif mapped:
-        # Several episodes means a pack; track it per season rather than per episode.
-        season = min(int(entry.get("season") or 0) for entry in mapped)
+        # Several episodes means a pack; record exact covered pairs so split cours stay independent.
+        covered_episodes = tuple(
+            sorted(
+                {
+                    (int(entry.get("season") or 0), int(entry.get("episode") or 0))
+                    for entry in mapped
+                    if int(entry.get("episode") or 0) > 0
+                }
+            )
+        )
+        season = (
+            min(s for s, _ in covered_episodes)
+            if covered_episodes
+            else min(int(entry.get("season") or 0) for entry in mapped)
+        )
         episode = 0
         episode_source = "pack"
     else:
@@ -383,6 +412,7 @@ def release_from_item(
         otl=bool(item.get("otl")),
         episode_source=episode_source,
         url=url,
+        covered_episodes=covered_episodes,
     )
 
 
@@ -1646,9 +1676,19 @@ CREATE TABLE IF NOT EXISTS grabbed (
     episode   INTEGER NOT NULL,
     title     TEXT NOT NULL,
     level     INTEGER,
+    url       TEXT NOT NULL DEFAULT '',
     grabbed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS grabbed_episode ON grabbed (media_id, season, episode);
+CREATE TABLE IF NOT EXISTS grabbed_episodes (
+    media_id  TEXT NOT NULL,
+    season    INTEGER NOT NULL,
+    episode   INTEGER NOT NULL,
+    infohash  TEXT NOT NULL,
+    PRIMARY KEY (media_id, season, episode, infohash)
+);
+CREATE INDEX IF NOT EXISTS grabbed_episodes_lookup
+    ON grabbed_episodes (media_id, season, episode);
 CREATE TABLE IF NOT EXISTS polls (
     media_id  TEXT PRIMARY KEY,
     polled_at INTEGER NOT NULL
@@ -1686,8 +1726,30 @@ class State:
         creating = not path.exists()
         self._connection = sqlite3.connect(path)
         self._connection.executescript(_SCHEMA)
+        if not self._has_url_column():
+            self._connection.execute(
+                "ALTER TABLE grabbed ADD COLUMN url TEXT NOT NULL DEFAULT ''"
+            )
+        self._connection.execute(
+            "INSERT OR IGNORE INTO grabbed_episodes (media_id, season, episode, infohash)"
+            " SELECT media_id, season, episode, infohash FROM grabbed WHERE episode > 0"
+        )
+        self._connection.commit()
         if creating:
             LOG.info("creating state database at %s", path)
+
+    def _has_url_column(self) -> bool:
+        cols = {
+            row[1]
+            for row in self._connection.execute("PRAGMA table_info(grabbed)").fetchall()
+        }
+        return "url" in cols
+
+    def _has_grabbed_episodes_table(self) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grabbed_episodes'"
+        ).fetchone()
+        return row is not None
 
     def close(self) -> None:
         self._connection.close()
@@ -1729,17 +1791,30 @@ class State:
 
     def forget(self, media_id: str, episode: tuple[int, int] | None = None) -> int:
         """Drop recorded releases for a show, or for one episode of it."""
+        has_ep_table = self._has_grabbed_episodes_table()
         if episode is None:
             cursor = self._connection.execute(
                 "DELETE FROM grabbed WHERE media_id = ?", (media_id,)
             )
-        else:
-            cursor = self._connection.execute(
-                "DELETE FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
+            if has_ep_table:
+                self._connection.execute(
+                    "DELETE FROM grabbed_episodes WHERE media_id = ?", (media_id,)
+                )
+            self._connection.commit()
+            return cursor.rowcount
+        cursor = self._connection.execute(
+            "DELETE FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
+            (media_id, episode[0], episode[1]),
+        )
+        ep_deleted = 0
+        if has_ep_table:
+            ep_cursor = self._connection.execute(
+                "DELETE FROM grabbed_episodes WHERE media_id = ? AND season = ? AND episode = ?",
                 (media_id, episode[0], episode[1]),
             )
+            ep_deleted = ep_cursor.rowcount
         self._connection.commit()
-        return cursor.rowcount
+        return max(cursor.rowcount, ep_deleted)
 
     def reset_poll(self, media_id: str) -> None:
         """Forget when the show was last polled, so the next poll reads it all."""
@@ -1763,11 +1838,21 @@ class State:
             row = self._connection.execute(
                 "SELECT COUNT(*) FROM grabbed WHERE media_id = ?", (media_id,)
             ).fetchone()
-        else:
+            return row[0] if row else 0
+        if self._has_grabbed_episodes_table():
             row = self._connection.execute(
-                "SELECT COUNT(*) FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
-                (media_id, episode[0], episode[1]),
+                "SELECT COUNT(*) FROM ("
+                " SELECT infohash FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?"
+                " UNION"
+                " SELECT infohash FROM grabbed_episodes WHERE media_id = ? AND season = ? AND episode = ?"
+                ")",
+                (media_id, episode[0], episode[1], media_id, episode[0], episode[1]),
             ).fetchone()
+            return row[0] if row else 0
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
+            (media_id, episode[0], episode[1]),
+        ).fetchone()
         return row[0] if row else 0
 
     def episodes(self, media_id: str) -> list[tuple[int, int]]:
@@ -1779,18 +1864,70 @@ class State:
         ).fetchall()
         return [(row[0], row[1]) for row in rows]
 
+    def episode_details(self, media_id: str) -> list[tuple[str, int, int, str, str]]:
+        """Recorded episodes and packs of a show: (label, season, episode, title, url)."""
+        has_url = self._has_url_column()
+        has_ep_table = self._has_grabbed_episodes_table()
+        select_url = "url" if has_url else "''"
+        rows = self._connection.execute(
+            f"SELECT infohash, season, episode, title, {select_url} FROM grabbed WHERE media_id = ?",
+            (media_id,),
+        ).fetchall()
+        covered_by_hash: dict[str, list[tuple[int, int]]] = {}
+        if has_ep_table:
+            for infohash, season, episode in self._connection.execute(
+                "SELECT infohash, season, episode FROM grabbed_episodes"
+                " WHERE media_id = ? ORDER BY season, episode",
+                (media_id,),
+            ).fetchall():
+                covered_by_hash.setdefault(infohash, []).append((season, episode))
+        items: list[tuple[tuple[int, int, int, str, str], tuple[str, int, int, str, str]]] = []
+        for infohash, season, episode, title, url in rows:
+            if episode > 0:
+                label = f"S{season:02d}E{episode:02d}"
+                sort_key = (season, episode, 0, title, infohash)
+            else:
+                pairs = covered_by_hash.get(infohash, [])
+                label = _format_episode_span(pairs, season)
+                first_s, first_e = pairs[0] if pairs else (season, 0)
+                sort_key = (first_s, first_e, -1, title, infohash)
+            items.append((sort_key, (label, season, episode, title, url or "")))
+        items.sort(key=lambda entry: entry[0])
+        return [entry[1] for entry in items]
+
     def has_episode(self, media_id: str, season: int, episode: int) -> bool:
         row = self._connection.execute(
             "SELECT 1 FROM grabbed WHERE media_id = ? AND season = ? AND episode = ?",
             (media_id, season, episode),
         ).fetchone()
-        return row is not None
+        if row is not None:
+            return True
+        if episode > 0 and self._has_grabbed_episodes_table():
+            row = self._connection.execute(
+                "SELECT 1 FROM grabbed_episodes WHERE media_id = ? AND season = ? AND episode = ?",
+                (media_id, season, episode),
+            ).fetchone()
+            return row is not None
+        return False
+
+    def backfill_url(self, infohash: str, url: str) -> bool:
+        """Fill in an empty torrent URL when matching an already-grabbed infohash."""
+        if not infohash or not url:
+            return False
+        cursor = self._connection.execute(
+            "UPDATE grabbed SET url = ? WHERE infohash = ? AND url = ''",
+            (url, infohash),
+        )
+        if cursor.rowcount:
+            self._connection.commit()
+            return True
+        return False
 
     def record(self, media_id: str, release: Release) -> None:
         self._connection.execute(
             "INSERT OR REPLACE INTO grabbed"
-            " (infohash, media_id, season, episode, title, level, grabbed_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " (infohash, media_id, season, episode, title, level, url, grabbed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 release.infohash,
                 media_id,
@@ -1798,9 +1935,24 @@ class State:
                 release.episode,
                 release.title,
                 release.level,
+                release.url,
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
             ),
         )
+        self._connection.execute(
+            "DELETE FROM grabbed_episodes WHERE infohash = ?", (release.infohash,)
+        )
+        pairs = (
+            release.covered_episodes
+            if release.covered_episodes
+            else (((release.season, release.episode),) if release.episode > 0 else ())
+        )
+        if pairs:
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO grabbed_episodes (media_id, season, episode, infohash)"
+                " VALUES (?, ?, ?, ?)",
+                [(media_id, season, episode, release.infohash) for season, episode in pairs],
+            )
         self._connection.commit()
 
 
@@ -1941,7 +2093,10 @@ def _rejection_reason(
         return f"resolution {release.resolution!r} not in {settings.resolutions}"
     if begin is not None:
         if isinstance(begin, tuple):
-            if release.episode_key < begin:
+            if release.batch and release.covered_episodes:
+                if max(release.covered_episodes) < begin:
+                    return f"before begin {begin}"
+            elif release.episode_key < begin:
                 return f"before begin {begin}"
         elif release.absolute is None:
             return f"no absolute episode number for begin {begin}"
@@ -2020,7 +2175,8 @@ def select(
 ) -> list[Release]:
     """Pick at most one release per episode, best-first, skipping known ones."""
     prefix = media_id or "select"
-    candidates: dict[tuple[int, int], list[Release]] = {}
+    pack_candidates: dict[tuple[int, int, tuple[tuple[int, int], ...]], list[Release]] = {}
+    single_candidates: dict[tuple[int, int], list[Release]] = {}
     for release in releases:
         if not release.infohash:
             LOG.debug("%s: skipped %s: missing infohash", prefix, release.title)
@@ -2049,11 +2205,100 @@ def select(
                 f" {release.url}" if release.url else "",
             )
             continue
-        candidates.setdefault(release.episode_key, []).append(release)
+        if release.batch and release.episode == 0:
+            pack_key = (release.season, release.episode, release.covered_episodes)
+            pack_candidates.setdefault(pack_key, []).append(release)
+        else:
+            single_candidates.setdefault(release.episode_key, []).append(release)
 
     chosen: list[Release] = []
-    for key in sorted(candidates):
-        group = candidates[key]
+    covered_this_run: set[tuple[int, int]] = set()
+
+    pack_entries: list[
+        tuple[tuple, Release, tuple[int, int, tuple[tuple[int, int], ...]], list[Release]]
+    ] = []
+    for pack_key, group in pack_candidates.items():
+        best = min(group, key=lambda release: rank(release, settings))
+        season, _ep, covered = pack_key
+        sort_key = (
+            rank(best, settings),
+            min(covered) if covered else (season, 0),
+            -len(covered),
+            season,
+            covered,
+        )
+        pack_entries.append((sort_key, best, pack_key, group))
+    pack_entries.sort(key=lambda entry: entry[0])
+
+    for _sort_key, best, pack_key, group in pack_entries:
+        season, _ep, covered = pack_key
+        span = _format_episode_span(covered, season)
+        if state is not None and state.has_release(best.infohash):
+            LOG.debug(
+                "%s: skipped %s %s: infohash already in state",
+                prefix,
+                span,
+                best.infohash[:8],
+            )
+            continue
+        if covered:
+            if any(
+                pair in covered_this_run
+                or (state is not None and bool(media_id) and state.has_episode(media_id, pair[0], pair[1]))
+                for pair in covered
+            ):
+                LOG.debug(
+                    "%s: skipped %s (%d candidate(s)): covered episode already recorded",
+                    prefix,
+                    span,
+                    len(group),
+                )
+                continue
+        elif state is not None and media_id and state.has_episode(media_id, season, 0):
+            LOG.debug(
+                "%s: skipped %s (%d candidate(s)): episode already in state",
+                prefix,
+                span,
+                len(group),
+            )
+            continue
+        LOG.debug(
+            "%s: picked %s (%s) from %d candidate(s): %s rank=%s %s%s",
+            prefix,
+            span,
+            best.episode_source or "unknown",
+            len(group),
+            best.infohash[:8],
+            rank(best, settings),
+            best.title,
+            f" {best.url}" if best.url else "",
+        )
+        if len(group) > 1:
+            for candidate in group:
+                if candidate is not best:
+                    LOG.debug(
+                        "%s:   not picked %s: %s rank=%s %s%s",
+                        prefix,
+                        span,
+                        candidate.infohash[:8],
+                        rank(candidate, settings),
+                        candidate.title,
+                        f" {candidate.url}" if candidate.url else "",
+                    )
+        chosen.append(best)
+        covered_this_run.update(covered)
+
+    for key in sorted(single_candidates):
+        group = single_candidates[key]
+        if key in covered_this_run:
+            LOG.debug(
+                "%s: skipped S%02dE%02d (%d candidate(s)): covered by selected pack",
+                prefix,
+                key[0],
+                key[1],
+                len(group),
+            )
+            continue
         if state is not None and media_id and state.has_episode(media_id, key[0], key[1]):
             LOG.debug(
                 "%s: skipped S%02dE%02d (%d candidate(s)): episode already in state",
@@ -2287,8 +2532,12 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
             label = feed_title or show.title or show.media_id
             log_label = label if label == show.media_id else f"{label} ({show.media_id})"
             show_url = f"{MEDIA_URL}/{urllib.parse.quote(show.media_id)}"
-            if not dry_run and feed_title:
-                state.record_media(show.media_id, feed_title)
+            if not dry_run and state is not None:
+                if feed_title:
+                    state.record_media(show.media_id, feed_title)
+                for release in releases:
+                    if release.infohash and release.url and state.has_release(release.infohash):
+                        state.backfill_url(release.infohash, release.url)
             picks = select(
                 releases, settings, media_id=show.media_id, state=state, begin=show.begin
             )
@@ -2330,8 +2579,13 @@ def _run_once(config: Config, *, dry_run: bool = False, only: list[str] | None =
                     meta.append(f"L{release.level}")
                 if release.infohash:
                     meta.append(release.infohash[:8])
+                ep_label = (
+                    _format_episode_span(release.covered_episodes, release.season)
+                    if release.covered_episodes
+                    else f"S{release.season:02d}E{release.episode:02d}"
+                )
                 description = (
-                    f"{log_label} S{release.season:02d}E{release.episode:02d}{source}"
+                    f"{log_label} {ep_label}{source}"
                     f" [{', '.join(meta)}] {release.title}"
                 )
                 suffix = f" {release.url}" if release.url else ""
@@ -2450,6 +2704,58 @@ def _format_group_langs(langs: dict) -> str:
     return "; ".join(parts)
 
 
+def _episode_search_url(
+    media_id: str,
+    episode_ids: list[str],
+    *,
+    group_id: str = "",
+    match_any: bool = False,
+) -> str:
+    if not media_id or not episode_ids:
+        return ""
+    params: list[tuple[str, str]] = [("media_id", media_id)]
+    if group_id:
+        params.append(("group_id", group_id))
+    params.append(("episode_ids", ",".join(episode_ids)))
+    if match_any:
+        params.append(("episode_match_any", "true"))
+    return f"{WEB_SEARCH_URL}?{urllib.parse.urlencode(params, safe=',')}"
+
+
+def _match_media_groups(info: dict, query: str) -> list[dict]:
+    needle = query.strip().lower()
+    if not needle:
+        return []
+    matched: list[dict] = []
+    for entry in info.get("groups") or []:
+        candidates = (
+            entry.get("name"),
+            entry.get("display_name"),
+            entry.get("tag"),
+            entry.get("display_tag"),
+            str(entry.get("id") or ""),
+        )
+        if any(
+            isinstance(val, str) and val.strip().lower() == needle
+            for val in candidates
+        ):
+            matched.append(entry)
+    return matched
+
+
+def _group_episode_status(ep_meta: dict) -> str:
+    level = ep_meta.get("level")
+    vtype = _VIDEO_TYPE_BY_INDEX.get(ep_meta.get("video_type"))
+    parts: list[str] = []
+    if isinstance(level, int):
+        parts.append(f"L{level}")
+    if vtype:
+        parts.append(vtype)
+    if ep_meta.get("mtl"):
+        parts.append("mtl")
+    return " ".join(parts) or "available"
+
+
 def _episode_group_counts(info: dict) -> dict[str, int]:
     counts: dict[str, int] = {}
     for entry in info.get("groups") or []:
@@ -2459,14 +2765,48 @@ def _episode_group_counts(info: dict) -> dict[str, int]:
     return counts
 
 
-def _print_media_episodes(info: dict, *, detailed: bool) -> None:
+def _format_detailed_episodes(
+    ordered: list[dict],
+    status_for: dict[str, str],
+    media_id: str,
+    *,
+    group_id: str = "",
+    links: bool = False,
+) -> None:
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    for ep in ordered:
+        season = int(ep.get("season") or 0)
+        number = int(ep.get("episode") or 0)
+        ep_tag = f"S{season:02d}E{number:02d}"
+        air = _parse_air(ep.get("airDateUtc"))
+        date_str = air.strftime("%Y-%m-%d") if air else "TBA"
+        ep_id = str(ep["id"]) if ep.get("id") is not None else ""
+        status = status_for[ep_id]
+        abs_num = ep.get("absolute")
+        abs_str = f"#{abs_num}" if abs_num else ""
+        title = str(ep.get("title") or "")
+        url = _episode_search_url(media_id, [ep_id], group_id=group_id) if ep_id else ""
+        rows.append((ep_tag, abs_str, date_str, status, title, url))
+    ep_w = max(len(r[0]) for r in rows)
+    has_abs = any(r[1] for r in rows)
+    abs_w = max(5, max(len(r[1]) for r in rows)) if has_abs else 0
+    status_w = max(11, max(len(r[3]) for r in rows))
+    for ep_tag, abs_str, date_str, status, title, url in rows:
+        abs_col = f"  {abs_str:<{abs_w}}" if has_abs else ""
+        title_col = f"  {title}" if title else ""
+        row_text = f"{ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status:<{status_w}}{title_col}"
+        print(f"  {_terminal_link(row_text, url, enabled=links)}")
+
+
+def _print_media_episodes(
+    info: dict,
+    *,
+    detailed: bool,
+    group_filter: str | None = None,
+    links: bool = False,
+) -> None:
     episodes = list(info.get("episodes") or [])
-    print("episodes:")
-    if not episodes:
-        print("  (none)")
-        return
-    counts = _episode_group_counts(info)
-    now = datetime.now(timezone.utc)
+    media_id = str(info.get("id") or "")
     ordered = sorted(
         episodes,
         key=lambda ep: (
@@ -2475,50 +2815,86 @@ def _print_media_episodes(info: dict, *, detailed: bool) -> None:
             int(ep.get("episode") or 0),
         ),
     )
+    if group_filter is not None:
+        matched = _match_media_groups(info, group_filter)
+        header_name = (
+            str(matched[0].get("name") or matched[0].get("display_name") or group_filter.strip())
+            if len(matched) == 1
+            else group_filter.strip()
+        )
+        print(f"episodes ({header_name}):")
+        if not matched or not episodes:
+            print("  (none)")
+            return
+        group_id = str(matched[0].get("id") or "") if len(matched) == 1 else ""
+        ep_meta_by_id: dict[str, dict] = {}
+        for group_entry in matched:
+            for ep_id, meta in (group_entry.get("episodes") or {}).items():
+                key = str(ep_id)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                existing = ep_meta_by_id.get(key)
+                if existing is None:
+                    ep_meta_by_id[key] = meta_dict
+                else:
+                    new_lvl = meta_dict.get("level")
+                    old_lvl = existing.get("level")
+                    if isinstance(new_lvl, int) and (
+                        not isinstance(old_lvl, int) or new_lvl > old_lvl
+                    ):
+                        ep_meta_by_id[key] = meta_dict
+        filtered = [ep for ep in ordered if ep.get("id") is not None and str(ep.get("id")) in ep_meta_by_id]
+        if not filtered:
+            print("  (none)")
+            return
+        status_for = {
+            str(ep["id"]): _group_episode_status(ep_meta_by_id[str(ep["id"])])
+            for ep in filtered
+        }
+        _format_detailed_episodes(
+            filtered, status_for, media_id, group_id=group_id, links=links
+        )
+        return
+
+    print("episodes:")
+    if not episodes:
+        print("  (none)")
+        return
+    counts = _episode_group_counts(info)
+    now = datetime.now(timezone.utc)
     if detailed:
-        rows: list[tuple[str, str, str, str, str]] = []
+        status_for = {}
         for ep in ordered:
-            season = int(ep.get("season") or 0)
-            number = int(ep.get("episode") or 0)
-            ep_tag = f"S{season:02d}E{number:02d}"
-            air = _parse_air(ep.get("airDateUtc"))
-            date_str = air.strftime("%Y-%m-%d") if air else "TBA"
-            count = counts.get(str(ep.get("id")), 0)
+            ep_id = str(ep["id"]) if ep.get("id") is not None else ""
+            count = counts.get(ep_id, 0) if ep_id else 0
             if count > 0:
                 status = f"{count} {'group' if count == 1 else 'groups'}"
             elif _aired(ep, now):
                 status = "no releases"
             else:
                 status = "unaired"
-            abs_num = ep.get("absolute")
-            abs_str = f"#{abs_num}" if abs_num else ""
-            title = str(ep.get("title") or "")
-            rows.append((ep_tag, abs_str, date_str, status, title))
-        ep_w = max(len(r[0]) for r in rows)
-        has_abs = any(r[1] for r in rows)
-        abs_w = max(5, max(len(r[1]) for r in rows)) if has_abs else 0
-        status_w = max(11, max(len(r[3]) for r in rows))
-        for ep_tag, abs_str, date_str, status, title in rows:
-            abs_col = f"  {abs_str:<{abs_w}}" if has_abs else ""
-            title_col = f"  {title}" if title else ""
-            print(f"  {ep_tag:<{ep_w}}{abs_col}  {date_str:<10}  {status:<{status_w}}{title_col}")
+            status_for[ep_id] = status
+        _format_detailed_episodes(ordered, status_for, media_id, links=links)
         return
+
     by_season: dict[int, list[dict]] = {}
     for ep in ordered:
         by_season.setdefault(int(ep.get("season") or 0), []).append(ep)
-    summary_rows: list[tuple[str, str, int, int, int]] = []
+    summary_rows: list[tuple[str, str, int, int, int, list[str]]] = []
     for season in sorted(by_season, key=lambda s: (s == 0, s)):
         items = by_season[season]
         nums = [int(ep.get("episode") or 0) for ep in items]
         lo, hi = min(nums), max(nums)
         span = f"E{lo:02d}" if lo == hi else f"E{lo:02d}-E{hi:02d}"
         aired_n = sum(1 for ep in items if _aired(ep, now))
-        avail_n = sum(1 for ep in items if counts.get(str(ep.get("id")), 0) > 0)
-        summary_rows.append((f"S{season:02d}", span, aired_n, len(items), avail_n))
+        avail_n = sum(1 for ep in items if ep.get("id") is not None and counts.get(str(ep.get("id")), 0) > 0)
+        ep_ids = [str(ep["id"]) for ep in items if ep.get("id") is not None and str(ep["id"])]
+        summary_rows.append((f"S{season:02d}", span, aired_n, len(items), avail_n, ep_ids))
     season_w = max(3, max(len(r[0]) for r in summary_rows))
     span_w = max(9, max(len(r[1]) for r in summary_rows))
-    for season_str, span, aired_n, total_n, avail_n in summary_rows:
-        print(f"  {season_str:<{season_w}}  {span:<{span_w}}  ({aired_n}/{total_n} aired, {avail_n} available)")
+    for season_str, span, aired_n, total_n, avail_n, ep_ids in summary_rows:
+        row_text = f"{season_str:<{season_w}}  {span:<{span_w}}  ({aired_n}/{total_n} aired, {avail_n} available)"
+        url = _episode_search_url(media_id, ep_ids, match_any=len(ep_ids) > 1)
+        print(f"  {_terminal_link(row_text, url, enabled=links)}")
 
 
 def _print_media_groups(info: dict, *, links: bool = False) -> None:
@@ -2552,16 +2928,23 @@ def _print_media_details(
     show_episodes: bool,
     show_groups: bool,
     detailed_episodes: bool,
+    group_filter: str | None = None,
     links: bool = False,
 ) -> None:
     if show_episodes:
-        _print_media_episodes(info, detailed=detailed_episodes)
+        _print_media_episodes(
+            info,
+            detailed=detailed_episodes,
+            group_filter=group_filter,
+            links=links,
+        )
     if show_groups:
         _print_media_groups(info, links=links)
 
 
 def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
-    show_groups = getattr(options, "groups", False)
+    raw_group = getattr(options, "group", None)
+    group_filter = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else None
     show_episodes = getattr(options, "episodes", False)
     links = _supports_hyperlinks()
     query = options.query.strip()
@@ -2571,11 +2954,29 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
         except NekobtError:
             info = None
         if info:
+            if group_filter is not None:
+                if not _match_media_groups(info, group_filter):
+                    target = info.get("id") or query.lower()
+                    print(
+                        f"no release group matched {group_filter!r} for {target}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(_format_media_line(info.get("id"), info.get("year"), str(info.get("title") or ""), links=links))
+                _print_media_details(
+                    info,
+                    show_episodes=True,
+                    show_groups=False,
+                    detailed_episodes=True,
+                    group_filter=group_filter,
+                    links=links,
+                )
+                return 0
             print(_format_media_line(info.get("id"), info.get("year"), str(info.get("title") or ""), links=links))
             _print_media_details(
                 info,
-                show_episodes=show_episodes or not show_groups,
-                show_groups=show_groups or not show_episodes,
+                show_episodes=True,
+                show_groups=not show_episodes,
                 detailed_episodes=show_episodes,
                 links=links,
             )
@@ -2585,11 +2986,12 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
     if not results:
         print(f"no media matched {options.query!r}", file=sys.stderr)
         return 1
+    want_details = show_episodes or group_filter is not None
     for index, result in enumerate(results):
-        if index and (show_groups or show_episodes):
+        if index and want_details:
             print()
         print(_format_media_line(result.get("id"), result.get("year"), str(result.get("title") or ""), links=links))
-        if show_groups or show_episodes:
+        if want_details:
             mid = str(result.get("id") or "")
             if not mid:
                 continue
@@ -2601,15 +3003,17 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
             if info:
                 _print_media_details(
                     info,
-                    show_episodes=show_episodes,
-                    show_groups=show_groups,
-                    detailed_episodes=show_episodes and len(results) == 1 and not show_groups,
+                    show_episodes=True,
+                    show_groups=False,
+                    detailed_episodes=(group_filter is not None) or (show_episodes and len(results) == 1),
+                    group_filter=group_filter,
                     links=links,
                 )
     return 0
 
 
 def command_list(config: Config, options: argparse.Namespace | None = None) -> int:
+    links = _supports_hyperlinks()
     if getattr(options, "episodes", None):
         # Completion calls this with TAB: never create, migrate or lock state.
         if config.state_path.exists():
@@ -2618,8 +3022,10 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
             media_id = by_lower.get(raw_id.lower(), raw_id)
             try:
                 with State(config.state_path, readonly=True) as state:
-                    for season, episode in state.episodes(media_id):
-                        print(f"S{season:02d}E{episode:02d}")
+                    for label, _season, _episode, title, url in state.episode_details(media_id):
+                        display_title = title or url or label
+                        linked_title = _terminal_link(display_title, url, enabled=links)
+                        print(f"{label}\t{linked_title}")
             except sqlite3.Error as exc:
                 LOG.debug("cannot read %s: %s", config.state_path, exc)
         return 0
@@ -2633,6 +3039,8 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
             LOG.debug("cannot read %s: %s", config.state_path, exc)
     for show in config.shows:
         display_name = titles.get(show.media_id) or show.title or show.media_id
+        show_url = f"{MEDIA_URL}/{urllib.parse.quote(show.media_id)}"
+        linked_name = _terminal_link(display_name, show_url, enabled=links)
         display = {"video_types": "type", "allow_batch": "batch"}
         overrides = {
             display.get(key, key): value
@@ -2642,7 +3050,7 @@ def command_list(config: Config, options: argparse.Namespace | None = None) -> i
         if show.begin is not None:
             overrides["begin"] = show.begin
         extra = " ".join(f"{key}={_format_value(value)}" for key, value in overrides.items())
-        print(f"{show.media_id}\t{display_name}" + (f"\t{extra}" if extra else ""))
+        print(f"{show.media_id}\t{linked_name}" + (f"\t{extra}" if extra else ""))
     return 0
 
 
@@ -3157,7 +3565,7 @@ _COMPLETIONS = {
     "global": ["--config", "--version", "-v", "--verbose", "--log-file", "--log-backups"],
     "commands": {
         "run": ["--dry-run", "--show"],
-        "lookup": ["--limit", "--groups", "--episodes"],
+        "lookup": ["--limit", "--group", "--episodes"],
         "list": ["--episodes"],
         "add": [*_SHOW_OPTION_FLAGS],
         "remove": ["--forget", "--dry-run"],
@@ -3248,7 +3656,7 @@ _nekopull_episodes() {
     local show
     show="$(_nekopull_show_arg)"
     [[ -n "$show" ]] || return 0
-    _nekopull_list --episodes "$show"
+    _nekopull_list --episodes "$show" | awk -F'\t' '$1 ~ /^S[0-9][0-9]+E[0-9][0-9]+$/ { print $1 }'
 }
 
 _nekopull_show_arg() {
@@ -3381,7 +3789,7 @@ _nekopull() {
         --audio|--subs) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer_csv "$eq_prefix" "$val" @LANGUAGES@; return 0; } ;;
         --subdir) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && { _nekopull_offer_eq "$eq_prefix" "$val" true false; return 0; } ;;
         --title|--begin|--groups) [[ "$cmd" == "add" || "$cmd" == "edit" ]] && return 0 ;;
-        --limit) [[ "$cmd" == "lookup" ]] && return 0 ;;
+        --limit|--group) [[ "$cmd" == "lookup" ]] && return 0 ;;
     esac
     (( has_eq )) && return 0
     if [[ -z "$cmd" ]]; then
@@ -3458,7 +3866,7 @@ _nekopull_episodes() {
     local show
     show="$(_nekopull_show_arg)"
     [[ -n $show ]] || return 0
-    _nekopull_list --episodes $show
+    _nekopull_list --episodes $show | awk -F'\t' '$1 ~ /^S[0-9][0-9]+E[0-9][0-9]+$/ { print $1 }'
 }
 
 _nekopull_show_arg() {
@@ -3556,7 +3964,7 @@ _nekopull() {
         compadd -- 30m 1h 6h 1d
         return
     fi
-    if [[ $prev == --limit || $prev == --log-backups || $cur == --limit=* || $cur == --log-backups=* ]]; then
+    if [[ $prev == --limit || $prev == --group || $prev == --log-backups || $cur == --limit=* || $cur == --group=* || $cur == --log-backups=* ]]; then
         return
     fi
     if [[ $prev == --title || $prev == --begin || $prev == --groups || $cur == --title=* || $cur == --begin=* || $cur == --groups=* ]]; then
@@ -3757,11 +4165,15 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
     function Complete-NekopullEpisodes([string]$EqPrefix) {
         $show = Get-NekopullShowArg
         if (-not $show) { return }
-        foreach ($ep in (Invoke-NekopullList @('--episodes', $show))) {
-            if (-not $ep) { continue }
+        foreach ($line in (Invoke-NekopullList @('--episodes', $show))) {
+            if (-not $line) { continue }
+            $parts = $line -split "`t", 2
+            $ep = $parts[0]
+            if ($ep -notmatch '^S\d{2,}E\d{2,}$') { continue }
+            $title = if ($parts.Count -gt 1 -and $parts[1]) { $parts[1] } else { $ep }
             $text = "$EqPrefix$ep"
             if ($text -like "$wordToComplete*") {
-                [System.Management.Automation.CompletionResult]::new($text, $ep, 'ParameterValue', $ep)
+                [System.Management.Automation.CompletionResult]::new($text, $ep, 'ParameterValue', $title)
             }
         }
     }
@@ -3832,7 +4244,7 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
     if ($wordToComplete -like '--interval=*') {
         return Complete-NekopullWords @('--interval=30m', '--interval=1h', '--interval=6h', '--interval=1d')
     }
-    if ($wordToComplete -like '--limit=*' -or $wordToComplete -like '--title=*' -or $wordToComplete -like '--begin=*' -or $wordToComplete -like '--groups=*') {
+    if ($wordToComplete -like '--limit=*' -or $wordToComplete -like '--group=*' -or $wordToComplete -like '--title=*' -or $wordToComplete -like '--begin=*' -or $wordToComplete -like '--groups=*') {
         return
     }
     $showKeys = @(@PWSH_SHOW_KEYS@)
@@ -3905,6 +4317,7 @@ Register-ArgumentCompleter -Native -CommandName @('nekopull', 'nekopull.exe') -S
         '--begin' { if ($cmd -in @('add', 'edit')) { return } }
         '--groups' { if ($cmd -in @('add', 'edit')) { return } }
         '--limit' { if ($cmd -eq 'lookup') { return } }
+        '--group' { if ($cmd -eq 'lookup') { return } }
     }
 
     if ($wordToComplete -like '-*') {
@@ -4087,7 +4500,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum results (>= 1, default 10)",
     )
     lookup.add_argument(
-        "--groups", action="store_true", help="list release groups for matching show(s)"
+        "--group",
+        metavar="NAME",
+        help="list episodes released by a specific group (name, tag, or id)",
     )
     lookup.add_argument(
         "--episodes", action="store_true", help="list available episodes for matching show(s)"
@@ -4100,7 +4515,7 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument(
         "--episodes",
         metavar="MEDIA_ID",
-        help="print the recorded episodes of one show as S03E09 lines",
+        help="print recorded episodes and packs of one show as tab-separated lines",
     )
     listing.set_defaults(func=command_list)
 

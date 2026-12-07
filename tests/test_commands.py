@@ -196,13 +196,60 @@ class CommandsTest(unittest.TestCase):
             )
             config = load_config(path, migrate=False)
             with State(config.state_path) as state:
-                state.record("s1", make_release(season=3, episode=9))
-                state.record("s1", make_release(season=3, episode=7, infohash="b"))
+                state.record("s1", make_release(season=3, episode=9, title="Ep Nine", url="https://nekobt.to/torrents/9"))
+                state.record("s1", make_release(season=3, episode=7, infohash="b", title="Ep Seven"))
+                state.record(
+                    "s1",
+                    make_release(
+                        season=4,
+                        episode=0,
+                        batch=True,
+                        infohash="p1",
+                        title="Season 4 Part 1",
+                        covered_episodes=tuple((4, e) for e in range(1, 17)),
+                        url="https://nekobt.to/torrents/41",
+                    ),
+                )
+                state.record(
+                    "s1",
+                    make_release(
+                        season=5,
+                        episode=0,
+                        batch=True,
+                        infohash="p2",
+                        title="Season 5 Batch",
+                    ),
+                )
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
                 code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
             self.assertEqual(code, 0)
-            self.assertEqual(buffer.getvalue().splitlines(), ["S03E07", "S03E09"])
+            self.assertEqual(
+                buffer.getvalue().splitlines(),
+                [
+                    "S03E07\tEp Seven",
+                    "S03E09\tEp Nine",
+                    "S04E01-E16\tSeason 4 Part 1",
+                    "S05 (pack)\tSeason 5 Batch",
+                ],
+            )
+
+            tty_buf = io.StringIO()
+            with mock.patch("nekopull._supports_hyperlinks", return_value=True), \
+                    contextlib.redirect_stdout(tty_buf):
+                code = nekopull.main(["--config", str(path), "list", "--episodes", "s1"])
+            self.assertEqual(code, 0)
+            tty_lines = tty_buf.getvalue().splitlines()
+            self.assertEqual(tty_lines[0], "S03E07\tEp Seven")
+            self.assertEqual(
+                tty_lines[1],
+                "S03E09\t\x1b]8;;https://nekobt.to/torrents/9\x1b\\Ep Nine\x1b]8;;\x1b\\",
+            )
+            self.assertEqual(
+                tty_lines[2],
+                "S04E01-E16\t\x1b]8;;https://nekobt.to/torrents/41\x1b\\Season 4 Part 1\x1b]8;;\x1b\\",
+            )
+            self.assertEqual(tty_lines[3], "S05 (pack)\tSeason 5 Batch")
 
     def test_list_episodes_never_creates_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,12 +271,31 @@ class CommandsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._config(tmp)
             with State(config.state_path) as state:
-                state.record("s1", make_release(season=2, episode=4))
+                state.record("s1", make_release(season=2, episode=4, title="Ep Four"))
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
                 code = nekopull.command_list(config, SimpleNamespace(episodes="S1"))
             self.assertEqual(code, 0)
-            self.assertEqual(buffer.getvalue().splitlines(), ["S02E04"])
+            self.assertEqual(buffer.getvalue().splitlines(), ["S02E04\tEp Four"])
+
+    def test_list_links_show_names_only_on_tty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            with State(config.state_path) as state:
+                state.record_media("s1", "Canonical One")
+            tty_buf = io.StringIO()
+            with mock.patch("nekopull._supports_hyperlinks", return_value=True), \
+                    contextlib.redirect_stdout(tty_buf):
+                self.assertEqual(nekopull.command_list(config), 0)
+            self.assertEqual(
+                tty_buf.getvalue().splitlines(),
+                ["s1\t\x1b]8;;https://nekobt.to/media/s1\x1b\\Canonical One\x1b]8;;\x1b\\"],
+            )
+            plain_buf = io.StringIO()
+            with mock.patch("nekopull._supports_hyperlinks", return_value=False), \
+                    contextlib.redirect_stdout(plain_buf):
+                self.assertEqual(nekopull.command_list(config), 0)
+            self.assertEqual(plain_buf.getvalue().splitlines(), ["s1\tCanonical One"])
 
     def test_list_falls_back_to_the_media_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -467,6 +533,40 @@ class CommandsTest(unittest.TestCase):
             )
             self.assertIn("S01E01 (from title) [1080p, L0, deadbeef]", joined)
             self.assertIn(f"{long_title} (added) https://nekobt.to/torrents/42", joined)
+
+    def test_run_backfills_url_by_exact_infohash_without_regrabbing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            with State(config.state_path) as state:
+                state.record(
+                    "s1",
+                    make_release(season=1, episode=1, infohash="old1111", title="Ep 1", url=""),
+                )
+            fetched = [
+                make_release(
+                    season=1,
+                    episode=1,
+                    infohash="old1111",
+                    title="Ep 1",
+                    url="https://nekobt.to/torrents/777",
+                ),
+                make_release(
+                    season=1,
+                    episode=1,
+                    infohash="other2222",
+                    title="Ep 1 Other Torrent",
+                    url="https://nekobt.to/torrents/888",
+                ),
+            ]
+            client = SimpleNamespace(add=lambda *_a, **_kw: self.fail("should not re-grab"))
+            with mock.patch("nekopull.fetch_feed", return_value=(fetched, "Show One")), \
+                    mock.patch("nekopull.make_client", return_value=client):
+                self.assertEqual(nekopull._run_once(config), 0)
+            with State(config.state_path, readonly=True) as state:
+                self.assertEqual(
+                    state.episode_details("s1"),
+                    [("S01E01", 1, 1, "Ep 1", "https://nekobt.to/torrents/777")],
+                )
 
     def test_run_resolves_download_dir_and_subdirs(self):
         cases = [
@@ -768,7 +868,7 @@ class LookupCommandTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("nekopull.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
-            code = nekopull.command_lookup(SimpleNamespace(query="S462", limit=5, groups=False, episodes=False))
+            code = nekopull.command_lookup(SimpleNamespace(query="S462", limit=5, group=None, episodes=False))
         self.assertEqual(code, 0)
         out = buf.getvalue()
         self.assertIn("s462  2023  Frieren: Beyond Journey's End", out)
@@ -779,36 +879,86 @@ class LookupCommandTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("nekopull.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
-            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=False, episodes=True))
+            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=True))
         self.assertEqual(code, 0)
         ep_out = buf.getvalue()
         self.assertIn("S01E01  #1     2023-09-29  2 groups     The Journey's End", ep_out)
         self.assertIn("S01E02  #2     2099-01-01  unaired      Future Ep", ep_out)
         self.assertNotIn("groups:", ep_out)
 
-    def test_lookup_query_with_groups_and_id_fallback(self):
+    def test_lookup_group_filter_and_id_fallback(self):
         sample = {
             "id": "s1",
             "year": 2025,
             "title": "One",
-            "episodes": [],
-            "groups": [{"name": "erai-raws", "max_level": 1, "episodes": {"1": {}}, "langs": {}}],
+            "episodes": [
+                {
+                    "id": 10,
+                    "season": 1,
+                    "episode": 1,
+                    "absolute": 1,
+                    "title": "Ep One",
+                    "airDateUtc": "2025-01-01T00:00:00Z",
+                },
+                {
+                    "id": 11,
+                    "season": 1,
+                    "episode": 2,
+                    "absolute": 2,
+                    "title": "Ep Two",
+                    "airDateUtc": "2025-01-08T00:00:00Z",
+                },
+            ],
+            "groups": [
+                {
+                    "id": "g42",
+                    "name": "erai-raws",
+                    "display_name": "Erai-raws",
+                    "tag": "ER",
+                    "episodes": {"10": {"level": 1, "video_type": 9}},
+                    "langs": {},
+                }
+            ],
         }
         buf = io.StringIO()
-        with mock.patch("nekopull.lookup_media", return_value=[{"id": "s1", "year": 2025, "title": "One"}]), \
-                mock.patch("nekopull.media_info", return_value=sample), \
+        with mock.patch("nekopull.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
-            code = nekopull.command_lookup(SimpleNamespace(query="one", limit=5, groups=True, episodes=False))
+            code = nekopull.command_lookup(SimpleNamespace(query="s1", limit=5, group="ER", episodes=False))
         self.assertEqual(code, 0)
-        self.assertIn("erai-raws", buf.getvalue())
-        self.assertNotIn("episodes:", buf.getvalue())
+        out = buf.getvalue()
+        self.assertIn("episodes (erai-raws):", out)
+        self.assertIn("S01E01", out)
+        self.assertIn("L1 web_dl", out)
+        self.assertNotIn("S01E02", out)
+
+        err = io.StringIO()
+        with mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stderr(err):
+            code = nekopull.command_lookup(SimpleNamespace(query="s1", limit=5, group="nope", episodes=False))
+        self.assertEqual(code, 1)
+        self.assertIn("no release group matched", err.getvalue())
+
+        # Title search with --group keeps all title matches and shows (none) for non-matching shows.
+        no_group_sample = {"id": "s2", "year": 2025, "title": "Two", "episodes": [], "groups": []}
+        buf = io.StringIO()
+        with mock.patch(
+            "nekopull.lookup_media",
+            return_value=[{"id": "s1", "year": 2025, "title": "One"}, {"id": "s2", "year": 2025, "title": "Two"}],
+        ), mock.patch("nekopull.media_info", side_effect=lambda _k, mid: sample if mid == "s1" else no_group_sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="one", limit=5, group="Erai-raws", episodes=False))
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("episodes (erai-raws):", out)
+        self.assertIn("episodes (Erai-raws):\n  (none)", out)
+        self.assertNotIn("groups:", out)
 
         # An m-prefixed search term like "m3" falls back to title search when /media/m3 fails.
         buf = io.StringIO()
         with mock.patch("nekopull.media_info", side_effect=nekopull.NekobtError("HTTP 404")), \
                 mock.patch("nekopull.lookup_media", return_value=[{"id": "s9", "year": 2024, "title": "M3"}]), \
                 contextlib.redirect_stdout(buf):
-            code = nekopull.command_lookup(SimpleNamespace(query="m3", limit=5, groups=False, episodes=False))
+            code = nekopull.command_lookup(SimpleNamespace(query="m3", limit=5, group=None, episodes=False))
         self.assertEqual(code, 0)
         self.assertIn("s9", buf.getvalue())
 
@@ -817,24 +967,51 @@ class LookupCommandTest(unittest.TestCase):
             "id": "s462",
             "year": 2023,
             "title": "Frieren",
-            "episodes": [],
-            "groups": [{"id": "4398244388404", "name": "9volt", "max_level": 3, "episodes": {"1": {}}, "langs": {}}],
+            "episodes": [
+                {"id": 1, "season": 1, "episode": 1, "title": "Ep1", "airDateUtc": "2023-09-29T14:00:00Z"},
+                {"id": 2, "season": 1, "episode": 2, "title": "Ep2", "airDateUtc": "2023-10-06T14:00:00Z"},
+            ],
+            "groups": [
+                {
+                    "id": "4398244388404",
+                    "name": "9volt",
+                    "max_level": 3,
+                    "episodes": {"1": {"level": 3, "video_type": 8}},
+                    "langs": {},
+                }
+            ],
         }
         buf = io.StringIO()
         with mock.patch("nekopull._supports_hyperlinks", return_value=True), \
                 mock.patch("nekopull.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
-            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=True, episodes=False))
+            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
         self.assertEqual(code, 0)
         out = buf.getvalue()
         self.assertIn("\x1b]8;;https://nekobt.to/media/s462\x1b\\s462  2023  Frieren\x1b]8;;\x1b\\", out)
         self.assertIn("\x1b]8;;https://nekobt.to/groups/4398244388404\x1b\\9volt\x1b]8;;\x1b\\", out)
+        self.assertIn(
+            "https://nekobt.to/search?media_id=s462&episode_ids=1,2&episode_match_any=true\x1b\\",
+            out,
+        )
+
+        # Detailed episode links (with and without --group)
+        buf = io.StringIO()
+        with mock.patch("nekopull._supports_hyperlinks", return_value=True), \
+                mock.patch("nekopull.media_info", return_value=sample), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group="9volt", episodes=False))
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "https://nekobt.to/search?media_id=s462&group_id=4398244388404&episode_ids=1\x1b\\",
+            buf.getvalue(),
+        )
 
         buf = io.StringIO()
         with mock.patch("nekopull._supports_hyperlinks", return_value=False), \
                 mock.patch("nekopull.media_info", return_value=sample), \
                 contextlib.redirect_stdout(buf):
-            nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, groups=True, episodes=False))
+            nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
         self.assertNotIn("\x1b]8;;", buf.getvalue())
 
         tty = SimpleNamespace(isatty=lambda: True)
@@ -887,7 +1064,7 @@ class LookupCommandTest(unittest.TestCase):
                 mock.patch("nekopull.media_info", side_effect=lambda _k, mid: infos[mid]), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(
-                SimpleNamespace(query="show", limit=5, groups=False, episodes=True)
+                SimpleNamespace(query="show", limit=5, group=None, episodes=True)
             )
         self.assertEqual(code, 0)
         lines = buf.getvalue().splitlines()

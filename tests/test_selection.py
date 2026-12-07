@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -252,6 +253,176 @@ class SelectTest(unittest.TestCase):
         self.assertIn("s1: picked S01E02 (title) from 2 candidate(s): dddd4444", joined)
         self.assertIn("https://nekobt.to/torrents/101", joined)
         self.assertIn("s1:   not picked S01E02: eeee5555", joined)
+
+    def test_split_cour_packs_stay_independent_and_cover_exact_episodes(self):
+        settings = Defaults(resolutions=["1080p"], allow_batch=True, groups=["pref", "other"])
+        p1_cov = tuple((4, e) for e in range(1, 17))
+        p2_cov = tuple((4, e) for e in range(17, 29))
+        part1 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="pack1111",
+            title="Show S04 Part 1",
+            group="pref",
+            covered_episodes=p1_cov,
+            url="https://nekobt.to/torrents/1001",
+        )
+        part2 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="pack2222",
+            title="Show S04 Part 2",
+            group="pref",
+            covered_episodes=p2_cov,
+            url="https://nekobt.to/torrents/1002",
+        )
+        full_lower = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="pack3333",
+            title="Show S04 Full",
+            group="other",
+            covered_episodes=p1_cov + p2_cov,
+        )
+        ep10 = make_release(season=4, episode=10, infohash="ep100000", title="Show S04E10")
+        ep29 = make_release(season=4, episode=29, infohash="ep290000", title="Show S04E29")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.db"
+            with State(db_path) as state:
+                # Both preferred split-cour parts win over lower-ranked full pack,
+                # and ep10 (inside Part 1) is skipped while ep29 (uncovered) is picked.
+                picks = select(
+                    [ep10, ep29, full_lower, part2, part1],
+                    settings,
+                    media_id="s824",
+                    state=state,
+                )
+                self.assertEqual([r.infohash for r in picks], ["pack1111", "pack2222", "ep290000"])
+
+                # Record only Part 1: E01..E16 are now blocked, Part 2 and E29 stay eligible.
+                state.record("s824", part1)
+                self.assertTrue(state.has_episode("s824", 4, 1))
+                self.assertTrue(state.has_episode("s824", 4, 16))
+                self.assertFalse(state.has_episode("s824", 4, 17))
+                picks2 = select(
+                    [ep10, ep29, part2, part1],
+                    settings,
+                    media_id="s824",
+                    state=state,
+                )
+                self.assertEqual([r.infohash for r in picks2], ["pack2222", "ep290000"])
+
+    def test_weekly_episode_blocks_overlapping_pack_but_not_other_cour(self):
+        settings = Defaults(resolutions=["1080p"], allow_batch=True)
+        part1 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p1hash",
+            title="S04 Part 1",
+            covered_episodes=tuple((4, e) for e in range(1, 17)),
+        )
+        part2 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p2hash",
+            title="S04 Part 2",
+            covered_episodes=tuple((4, e) for e in range(17, 29)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with State(Path(tmp) / "state.db") as state:
+                state.record("s824", make_release(season=4, episode=5, infohash="single05"))
+                picks = select([part1, part2], settings, media_id="s824", state=state)
+                self.assertEqual([r.infohash for r in picks], ["p2hash"])
+
+    def test_begin_tuple_accepts_part2_pack_and_rejects_part1_pack(self):
+        settings = Defaults(resolutions=["1080p"], allow_batch=True)
+        part1 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p1hash",
+            covered_episodes=tuple((4, e) for e in range(1, 17)),
+        )
+        part2 = make_release(
+            season=4,
+            episode=0,
+            batch=True,
+            infohash="p2hash",
+            covered_episodes=tuple((4, e) for e in range(17, 29)),
+        )
+        self.assertFalse(passes_filters(part1, settings, begin=(4, 17)))
+        self.assertTrue(passes_filters(part2, settings, begin=(4, 17)))
+
+    def test_state_legacy_migration_readonly_backfill_and_forget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE grabbed (
+                    infohash   TEXT PRIMARY KEY,
+                    media_id   TEXT NOT NULL,
+                    season     INTEGER NOT NULL,
+                    episode    INTEGER NOT NULL,
+                    title      TEXT NOT NULL,
+                    level      INTEGER,
+                    grabbed_at TEXT NOT NULL
+                );
+                CREATE TABLE polls (
+                    media_id  TEXT PRIMARY KEY,
+                    polled_at INTEGER NOT NULL
+                );
+                CREATE TABLE media (
+                    media_id   TEXT PRIMARY KEY,
+                    title      TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO grabbed (infohash, media_id, season, episode, title, level, grabbed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("oldhash1", "s1", 3, 9, "Show S03E09", 3, "2026-01-01T00:00:00+00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            # Readonly works on an un-migrated DB without modifying it
+            with State(db_path, readonly=True) as ro:
+                self.assertEqual(ro.episode_details("s1"), [("S03E09", 3, 9, "Show S03E09", "")])
+                self.assertTrue(ro.has_episode("s1", 3, 9))
+                self.assertEqual(ro.count("s1", (3, 9)), 1)
+
+            # Read-write migrates url + grabbed_episodes and backfills url by exact infohash
+            with State(db_path) as rw:
+                self.assertTrue(rw.backfill_url("oldhash1", "https://nekobt.to/torrents/555"))
+                # Does not overwrite an already populated URL or unmatched infohash
+                self.assertFalse(rw.backfill_url("oldhash1", "https://nekobt.to/torrents/999"))
+                self.assertFalse(rw.backfill_url("missing", "https://nekobt.to/torrents/777"))
+                self.assertEqual(
+                    rw.episode_details("s1"),
+                    [("S03E09", 3, 9, "Show S03E09", "https://nekobt.to/torrents/555")],
+                )
+                pack = make_release(
+                    season=4,
+                    episode=0,
+                    batch=True,
+                    infohash="packhash",
+                    title="Show S04 Part 1",
+                    covered_episodes=((4, 1), (4, 2), (4, 5)),
+                    url="https://nekobt.to/torrents/888",
+                )
+                rw.record("s1", pack)
+                self.assertEqual(rw.count("s1", (4, 5)), 1)
+                self.assertEqual(rw.forget("s1", (4, 5)), 1)
+                self.assertFalse(rw.has_episode("s1", 4, 5))
+                self.assertTrue(rw.has_episode("s1", 4, 1))
 
 
 if __name__ == "__main__":

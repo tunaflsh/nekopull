@@ -150,7 +150,7 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 | `type` | any | release types, e.g. `web_dl`, `bd_remux`, `dvd_raw` (more below); filter and preference order |
 | `resolutions` | `["1080p"]` | accepted resolutions (`2160p`, `1440p`, `1080p`, `720p`, `576p`, `480p`), read from the title; filter and preference order; `[]` accepts any |
 | `groups` | `[]` | canonical group names to prefer, case-insensitive, including joint releases (preference order only, never a filter; find with `nekopull lookup MEDIA_ID`) |
-| `batch` | `false` | accept season batches, tracked per season |
+| `batch` | `false` | accept season batches; mapped packs track exact covered episodes so split-cour parts stay independent |
 | `private_magnet` | `true` | hand over your private magnet when available (falls back to public without `apikey`) |
 | `subdir` | `false` | download into a per-show subdirectory (`true`/`false` here; `[[show]]` also accepts a folder name) |
 | `audio` | `[]` | audio languages that must all be present, e.g. `["ja"]` (filter only) |
@@ -285,9 +285,9 @@ back in the file and `run`/`verify` will store it again.
 | `nekopull run --dry-run` | report only, add nothing (does not create `state.db` if missing) |
 | `nekopull run --show MEDIA_ID` | restrict to one show (repeatable) |
 | `nekopull daemon` | poll continuously and watch `config.toml` (`--interval VALUE`, `--dry-run`; idles with 0 shows) |
-| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, `>= 1`, default `10`), or pass a media id / `--groups` / `--episodes` for release groups and episodes |
-| `nekopull list` | show configured shows, one per line: `media_id`, title, overrides (comma-separated lists, lowercase booleans, `S03` for season-only `begin`) |
-| `nekopull list --episodes MEDIA_ID` | print the episodes already recorded for one show |
+| `nekopull lookup TEXT\|MEDIA_ID` | find show ids (`--limit N`, `>= 1`, default `10`), or pass a media id / `--group NAME` / `--episodes` for release groups and clickable episodes |
+| `nekopull list` | show configured shows, one per line: `media_id`, clickable title on TTY, overrides (comma-separated lists, lowercase booleans, `S03` for season-only `begin`) |
+| `nekopull list --episodes MEDIA_ID` | print recorded episodes and packs for one show as `<label>\t<title>` lines (with clickable torrent links on TTY) |
 | `nekopull add MEDIA_ID [OPTIONS]` | add a `[[show]]` entry (fetches `title` from nekoBT unless `--title` overrides it; `--title ""` skips it; `--begin`, `--dry-run`, plus any `[defaults]` override flag) |
 | `nekopull edit MEDIA_ID ...\|--all [OPTIONS]` | update configured show(s) (`--fetch-title` or `--all --fetch-title` looks up `title` from nekoBT; `--unset KEY` clears overrides back to defaults; `--dry-run`; same options as `add`) |
 | `nekopull remove MEDIA_ID ...` | remove show(s) from `config.toml` (`--forget` also clears recorded state, `--dry-run`) |
@@ -310,7 +310,7 @@ Global options go before the subcommand: `--config PATH`, `-v` / `--verbose`
 ### Exit status
 
 - `0`: success
-- `1`: `lookup` matched nothing, `run` or `verify` failed an API/network/client/key check, or bulk `edit --fetch-title` failed on one or more shows
+- `1`: `lookup` matched nothing (or `--group` matched no group on a media id), `run` or `verify` failed an API/network/client/key check, or bulk `edit --fetch-title` failed on one or more shows
 - `2`: CLI usage error, configuration or file I/O error, or single-target `lookup` / `edit --fetch-title` API/network error
 - `130`: interrupted (`Ctrl-C`)
 

@@ -290,6 +290,8 @@ class CliTest(unittest.TestCase):
 
         lookup_help = " ".join(plain_help(subparsers.choices["lookup"]).split())
         self.assertIn(">= 1", lookup_help)
+        self.assertIn("--group NAME", lookup_help)
+        self.assertNotIn("--groups", lookup_help)
 
         completion_help = " ".join(plain_help(subparsers.choices["completion"]).split())
         self.assertIn("target shell (bash, zsh, or powershell)", completion_help)
@@ -439,6 +441,19 @@ class CompletionTest(unittest.TestCase):
                 '[[show]]\nmedia_id = "s1"\ntitle = "Show One"\n\n'
                 '[[show]]\nmedia_id = "s2"\ntitle = "Show Two"\n',
             )
+            with State(tmp_path / "state.db") as state:
+                state.record("s1", make_release(season=3, episode=9, title="Show S03E09"))
+                state.record(
+                    "s1",
+                    make_release(
+                        season=4,
+                        episode=0,
+                        batch=True,
+                        infohash="pack1",
+                        title="Show S04 Part 1",
+                        covered_episodes=((4, 1), (4, 2)),
+                    ),
+                )
             custom_cfg = tmp_path / "custom.toml"
             custom_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -478,6 +493,7 @@ run_case edit_all_flag 3 nekopull edit --all "--"
 run_case edit_unset_eq 4 nekopull edit s1 --unset "="
 run_case edit_unset_csv 3 nekopull edit s1 --unset=levels,p
 run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --show "="
+run_case forget_ep 4 nekopull forget s1 --episode ""
 """
             env = dict(os.environ)
             env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -522,6 +538,7 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
             self.assertIn("private_magnet", sections["edit_unset_eq"])
             self.assertIn("--unset=levels,private_magnet", sections["edit_unset_csv"])
             self.assertEqual(sections["cfg_eq_show"], ["s1", "s2"])
+            self.assertEqual(sections["forget_ep"], ["S03E09"])
 
     @unittest.skipUnless(
         shutil.which("zsh") and sys.platform != "win32",
@@ -553,6 +570,19 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                 '[[show]]\nmedia_id = "s1"\ntitle = "Show One"\n\n'
                 '[[show]]\nmedia_id = "s2"\ntitle = "Show Two"\n',
             )
+            with State(tmp_path / "state.db") as state:
+                state.record("s1", make_release(season=3, episode=9, title="Show S03E09"))
+                state.record(
+                    "s1",
+                    make_release(
+                        season=4,
+                        episode=0,
+                        batch=True,
+                        infohash="pack1",
+                        title="Show S04 Part 1",
+                        covered_episodes=((4, 1), (4, 2)),
+                    ),
+                )
             counter_file = tmp_path / "list_calls.log"
             shim_dir = tmp_path / "bin"
             shim_dir.mkdir()
@@ -689,6 +719,11 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
                     len(counter_file.read_text(encoding="utf-8").splitlines()),
                     1,
                 )
+
+                ep_out = run_zsh_case("nekopull forget s1 --episode ", 9)
+                self.assertIn("S03E09", ep_out)
+                self.assertNotIn("S04", ep_out)
+                self.assertNotIn("Part 1", ep_out)
             finally:
                 try:
                     os.write(master_fd, b"\x15exit\n")
@@ -729,7 +764,18 @@ run_case cfg_eq_show 4 nekopull --config={json.dumps(str(custom_cfg))} run --sho
             )
             with State(tmp_path / "state.db") as state:
                 state.record_media("s1", "Canonical One")
-                state.record("s1", make_release(season=3, episode=9))
+                state.record("s1", make_release(season=3, episode=9, title="Show S03E09"))
+                state.record(
+                    "s1",
+                    make_release(
+                        season=4,
+                        episode=0,
+                        batch=True,
+                        infohash="pack1",
+                        title="Show S04 Part 1",
+                        covered_episodes=((4, 1), (4, 2)),
+                    ),
+                )
 
             shim_dir = tmp_path / "bin"
             shim_dir.mkdir()

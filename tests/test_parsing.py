@@ -76,6 +76,10 @@ class ReleaseParsingTest(unittest.TestCase):
         self.assertEqual(release.season, 3)
         self.assertEqual(release.episode, 0)
         self.assertTrue(release.batch)
+        self.assertEqual(release.covered_episodes, ((3, 6), (3, 7)))
+        self.assertEqual(release_from_item(ITEM, EPISODES).covered_episodes, ())
+        unmapped_pack = dict(ITEM, media_episode_ids=[], title="Show S04 Batch 1080p", batch=True)
+        self.assertEqual(release_from_item(unmapped_pack, EPISODES).covered_episodes, ())
 
     def test_fallback_resolves_an_absolute_number(self):
         orphan = dict(ITEM, media_episode_ids=[], title="[Erai-raws] Show - 54 [1080p]")
