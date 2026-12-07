@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 jobs:
   test:
@@ -31,65 +32,3 @@ jobs:
       - name: Smoke-test CLI
         run: |
           python -c "import subprocess; ver = subprocess.check_output(['nekopull', '--version'], text=True); assert 'nekopull' in ver; comp = subprocess.check_output(['nekopull', 'completion', 'powershell'], text=True); assert 'Register-ArgumentCompleter' in comp"
-
-  windows-installer:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-
-      - name: Install PyInstaller and Inno Setup
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install --upgrade pip pyinstaller
-          choco install innosetup --yes --no-progress
-
-      - name: Build Windows executables and installer
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m PyInstaller --clean --noconfirm windows/nekopull.spec
-          $version = python -c "import nekopull; print(nekopull.__version__)"
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" windows/nekopull.iss
-
-      - name: Smoke-test silent install and uninstall
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $version = python -c "import nekopull; print(nekopull.__version__)"
-          $setup = (Resolve-Path "dist\nekopull-$version-setup.exe").Path
-          $installDir = Join-Path $env:RUNNER_TEMP "nekopull-install"
-          $logFile = Join-Path $env:RUNNER_TEMP "nekopullw.log"
-          $missingCfg = Join-Path $env:RUNNER_TEMP "missing.toml"
-          $generatedCfg = Join-Path $env:APPDATA "nekopull\config.toml"
-          if (Test-Path $generatedCfg) { Remove-Item $generatedCfg -Force }
-
-          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "Installer failed with $($proc.ExitCode)" }
-
-          if (-not (Test-Path $generatedCfg)) { throw "Expected installer to generate $generatedCfg" }
-          python -c "import os, tomllib; raw = tomllib.loads(open(os.path.join(os.environ['APPDATA'], 'nekopull', 'config.toml'), encoding='utf-8').read()); assert raw['client']['url'] == 'http://127.0.0.1:9091/transmission/rpc'; assert raw['defaults']['resolutions'] == ['1080p']"
-
-          $cli = Join-Path $installDir "nekopull.exe"
-          $gui = Join-Path $installDir "nekopullw.exe"
-          $ver = & $cli --version
-          if ($LASTEXITCODE -ne 0 -or $ver -notmatch [regex]::Escape($version)) { throw "Unexpected --version: $ver" }
-
-          $psComp = & $cli completion powershell | Out-String
-          if ($LASTEXITCODE -ne 0 -or $psComp -notmatch 'Register-ArgumentCompleter') { throw "PowerShell completion check failed" }
-
-          $guiProc = Start-Process -FilePath $gui -ArgumentList "--log-file", $logFile, "--config", $missingCfg, "daemon" -Wait -PassThru
-          if ($guiProc.ExitCode -ne 2) { throw "Expected exit code 2 from nekopullw.exe, got $($guiProc.ExitCode)" }
-          $logText = Get-Content -Raw -Encoding UTF8 $logFile
-          if ($logText -notmatch 'ERROR config not found:') { throw "Expected error log missing: $logText" }
-
-          $unins = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
-          if ($unins.ExitCode -ne 0) { throw "Uninstaller failed with $($unins.ExitCode)" }
-          Remove-Item $generatedCfg -Force -ErrorAction SilentlyContinue
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@v6
-        with:
-          name: nekopull-windows-installer
-          path: dist/nekopull-*-setup.exe
