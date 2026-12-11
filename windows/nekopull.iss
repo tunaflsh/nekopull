@@ -605,14 +605,17 @@ begin
     AddLine(Lines, 'password = "' + TomlEscape(Pass) + '"');
   AddLine(Lines, '');
 
-  AddLine(Lines, '# Find show ids with: nekopull lookup "title"');
-  AddLine(Lines, '# Add a show:         nekopull add s1539');
-  AddLine(Lines, '# Verify setup:       nekopull verify');
-  AddLine(Lines, '# Preview downloads:  nekopull run --dry-run');
-  AddLine(Lines, '# Daemon log:         %LOCALAPPDATA%\nekopull\nekopull.log');
+  AddLine(Lines, '# Find show ids:       nekopull lookup "title"');
+  AddLine(Lines, '# Inspect groups:      nekopull lookup s1539');
+  AddLine(Lines, '# Add a show:          nekopull add s1539');
+  AddLine(Lines, '# Add with groups:     nekopull add s1539 --groups toonshub,erai-raws');
+  AddLine(Lines, '# Verify setup:        nekopull verify');
+  AddLine(Lines, '# Preview downloads:   nekopull run --dry-run');
+  AddLine(Lines, '# Daemon log:          %LOCALAPPDATA%\nekopull\nekopull.log');
   AddLine(Lines, '# [[show]]');
   AddLine(Lines, '# media_id = "s1539"');
   AddLine(Lines, '# title = "Dusk Beyond the End of the World"');
+  AddLine(Lines, '# groups = ["toonshub", "erai-raws"]   # optional; restricts to these uploading groups');
 
   if SaveStringsToUTF8FileWithoutBOM(ConfigPath, Lines, False) then
     ConfigCreated := True;

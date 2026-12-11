@@ -28,24 +28,31 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
 
 1. Enable RPC access in Transmission (*Edit → Preferences → Remote → Allow remote access* on Windows; *Preferences → Remote* on Linux).
 
-2. Find the id of a show:
+2. Find a show's id, then inspect its episodes and release groups:
 
    ```sh
    nekopull lookup "towa no yuugure"
    #     s1539  2025  Dusk Beyond the End of the World
+
+   nekopull lookup s1539
+   # lists aired seasons and available release groups (e.g. erai-raws, toonshub)
    ```
 
-3. Add the show:
+   Pass `--group NAME` to inspect one group's episodes, sub levels, and release types (`nekopull lookup s1539 --group toonshub`).
+
+3. Add the show, optionally restricting it to specific release groups in priority order:
 
    ```sh
    nekopull add s1539
+   nekopull add s1539 --groups toonshub,erai-raws
    ```
 
    This creates `~/.config/nekopull/config.toml` (Linux) or
    `%APPDATA%\nekopull\config.toml` (Windows) with default Transmission settings
-   if missing, or appends to an existing config. Alternatively, copy
-   `config.example.toml` or edit the file manually (see
-   [Where credentials live](#where-credentials-live) for `apikey`):
+   if missing, or appends to an existing config. Change groups or other
+   overrides later with `nekopull edit s1539 --groups ...`. Alternatively, copy
+   `config.example.toml` or edit the file manually — see
+   [Where credentials live](#where-credentials-live) for `apikey`:
 
    ```toml
    # apikey = "..."   # optional
@@ -55,7 +62,9 @@ source .venv/bin/activate    # or use .venv/bin/nekopull
    url = "http://127.0.0.1:9091/transmission/rpc"
 
    [[show]]
-   media_id = "s1539"  # Dusk Beyond the End of the World
+   media_id = "s1539"
+   title = "Dusk Beyond the End of the World"
+   # groups = ["toonshub", "erai-raws"]   # optional; restricts to these uploading groups
    ```
 
 4. Check the setup, preview a poll, and run once (or see

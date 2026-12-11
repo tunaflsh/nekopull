@@ -46,4 +46,5 @@ media_id = "s4147"
 title = "Fire Force"
 levels = [0, 1]
 begin = "S03E07"         # per show only: S03, S03E07, or an absolute number like 55
+# groups = ["toonshub", "erai-raws"]   # find group names with `nekopull lookup s4147`
 # subdir = "Fire Force"  # true (show title), false (base dir), or custom folder name
