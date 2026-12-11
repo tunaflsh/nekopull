@@ -257,7 +257,8 @@ def release_from_item(
     group_names = tuple(
         name
         for g in (item.get("groups") or [])
-        if (name := str(g.get("name") or g.get("display_name") or "").strip())
+        if g.get("uploading_group") is not False
+        and (name := str(g.get("name") or g.get("display_name") or "").strip())
     )
     group = group_names[0] if group_names else None
 

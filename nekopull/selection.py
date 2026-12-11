@@ -39,6 +39,11 @@ def _rejection_reason(
         return f"codec {release.codec!r} not in {settings.codecs}"
     if settings.video_types and release.video_type not in settings.video_types:
         return f"type {release.video_type!r} not in {settings.video_types}"
+    if settings.groups:
+        wanted = {group.lower() for group in settings.groups}
+        release_groups = release.groups or ((release.group,) if release.group else ())
+        if not any(name.lower() in wanted for name in release_groups):
+            return f"groups {list(release_groups)} not in {settings.groups}"
     if settings.audio and not all(
         config._language_matches(release.audio_lang, want) for want in settings.audio
     ):

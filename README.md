@@ -149,7 +149,7 @@ One block per show. Any key from `[defaults]` may be set here to override it.
 | `codec` | any | accepted codecs (`h264`, `h265`, `av1`, `vp9`, `mpeg2`, `xvid`, `wmv`, `vc1`); filter and preference order |
 | `type` | any | release types, e.g. `web_dl`, `bd_remux`, `dvd_raw` (more below); filter and preference order |
 | `resolutions` | `["1080p"]` | accepted resolutions (`2160p`, `1440p`, `1080p`, `720p`, `576p`, `480p`), read from the title; filter and preference order; `[]` accepts any |
-| `groups` | `[]` | canonical group names to prefer, case-insensitive, including joint releases (preference order only, never a filter; find with `nekopull lookup MEDIA_ID`) |
+| `groups` | `[]` | accepted uploading group names, case-insensitive, ignoring credited source groups; filter and preference order; `[]` accepts any; find with `nekopull lookup MEDIA_ID` |
 | `batch` | `false` | accept season batches; mapped packs track exact covered episodes so split-cour parts stay independent |
 | `private_magnet` | `true` | hand over your private magnet when available (falls back to public without `apikey`) |
 | `subdir` | `false` | download into a per-show subdirectory (`true`/`false` here; `[[show]]` also accepts a folder name) |

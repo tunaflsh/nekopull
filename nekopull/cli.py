@@ -140,7 +140,7 @@ def _add_show_option_args(subparser: argparse.ArgumentParser) -> None:
         "--groups",
         action="append",
         metavar="NAME",
-        help="preferred release groups in priority order, not a filter (comma-separated or repeatable)",
+        help="accepted release groups in priority order (comma-separated or repeatable)",
     )
     subparser.add_argument(
         "--audio",

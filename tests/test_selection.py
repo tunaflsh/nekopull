@@ -173,6 +173,57 @@ class FilterTest(unittest.TestCase):
         self.assertLess(rank(first, settings), rank(second, settings))
         self.assertLess(rank(second, settings), rank(other, settings))
 
+    def test_groups_acts_as_hard_filter_when_set(self):
+        settings = Defaults(resolutions=["1080p"], groups=["ToonsHub"])
+        self.assertTrue(passes_filters(make_release(group="toonshub"), settings))
+        self.assertFalse(passes_filters(make_release(group="lbe3l"), settings))
+        self.assertFalse(passes_filters(make_release(group=None), settings))
+        self.assertTrue(passes_filters(make_release(group="lbe3l"), Defaults(resolutions=["1080p"])))
+
+    def test_uploading_group_ignores_credited_source_groups(self):
+        # Credited source groups carry uploading_group=False and must not match a group filter.
+        lbe3l_item = {
+            "title": "[LbE3L] Overgeared S01E11 [1080p CUSTOM WEBRip AV1]",
+            "infohash": "a" * 40,
+            "groups": [
+                {"name": "lbe3l", "display_name": "LbE3L", "uploading_group": True},
+                {"name": "toonshub", "display_name": "ToonsHub", "uploading_group": False},
+                {"name": "varyg", "display_name": "VARYG", "uploading_group": False},
+            ],
+        }
+        toonshub_item = {
+            "title": "[ToonsHub] Overgeared S01E11 1080p CR WEB-DL H.264",
+            "infohash": "b" * 40,
+            "groups": [
+                {"name": "toonshub", "display_name": "ToonsHub", "uploading_group": True},
+            ],
+        }
+        credited_only_item = {
+            "title": "[Anon] Overgeared S01E11 1080p",
+            "infohash": "c" * 40,
+            "groups": [
+                {"name": "toonshub", "display_name": "ToonsHub", "uploading_group": False},
+            ],
+        }
+        lbe3l = nekopull.release_from_item(lbe3l_item, {})
+        toonshub = nekopull.release_from_item(toonshub_item, {})
+        credited_only = nekopull.release_from_item(credited_only_item, {})
+        self.assertEqual(lbe3l.groups, ("lbe3l",))
+        self.assertEqual(lbe3l.group, "lbe3l")
+        self.assertEqual(toonshub.groups, ("toonshub",))
+        self.assertEqual(credited_only.groups, ())
+        self.assertIsNone(credited_only.group)
+
+        settings = Defaults(resolutions=["1080p"], groups=["toonshub"])
+        self.assertFalse(passes_filters(lbe3l, settings))
+        self.assertFalse(passes_filters(credited_only, settings))
+        self.assertTrue(passes_filters(toonshub, settings))
+        # Even when LbE3L is newer (earlier in the feed), select() rejects it and picks ToonsHub.
+        picks = select([lbe3l, credited_only, toonshub], settings)
+        self.assertEqual([r.infohash for r in picks], [toonshub.infohash])
+        # When no ToonsHub release is available, select() waits rather than falling back to LbE3L.
+        self.assertEqual(select([lbe3l, credited_only], settings), [])
+
 
 class SelectTest(unittest.TestCase):
     def test_one_per_episode_best_wins(self):
@@ -287,8 +338,12 @@ class SelectTest(unittest.TestCase):
             group="other",
             covered_episodes=p1_cov + p2_cov,
         )
-        ep10 = make_release(season=4, episode=10, infohash="ep100000", title="Show S04E10")
-        ep29 = make_release(season=4, episode=29, infohash="ep290000", title="Show S04E29")
+        ep10 = make_release(
+            season=4, episode=10, infohash="ep100000", title="Show S04E10", group="pref"
+        )
+        ep29 = make_release(
+            season=4, episode=29, infohash="ep290000", title="Show S04E29", group="pref"
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "state.db"

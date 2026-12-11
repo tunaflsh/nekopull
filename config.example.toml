@@ -23,7 +23,7 @@ resolutions = ["1080p"]
 batch = false
 private_magnet = true    # private magnet carries your passkey; false = public
 subdir = false           # true puts each show in a subfolder under download_dir
-groups = ["erai-raws"]   # preference only, never a filter
+# groups = ["erai-raws"] # accepted uploading groups in priority order; unset or [] accepts any
 
 [client]
 type = "transmission"

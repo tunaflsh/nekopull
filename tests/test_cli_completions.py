@@ -288,7 +288,7 @@ class CliTest(unittest.TestCase):
         add_help = " ".join(plain_help(subparsers.choices["add"]).split())
         self.assertIn("original translation", add_help)
         self.assertNotIn("AI/OCR TL", add_help)
-        self.assertIn("priority order, not a filter", add_help)
+        self.assertIn("accepted release groups in priority order", add_help)
         self.assertIn("0-3", add_help)
         self.assertIn("must all be present", add_help)
         self.assertIn("matching any", add_help)
