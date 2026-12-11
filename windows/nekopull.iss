@@ -30,6 +30,9 @@ Name: "addtopath"; Description: "Add nekopull to PATH (reopen terminals to take 
 Name: "autostart"; Description: "Start nekopull daemon at logon"; GroupDescription: "Additional options:"
 Name: "createconfig"; Description: "Create initial config.toml"; GroupDescription: "Additional options:"; Check: not ConfigFileExists
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\dist\nekopull\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
 Source: "..\config.example.toml"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -39,7 +42,9 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "nekopull"; ValueData: """{app}\nekopullw.exe"" daemon"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+Filename: "{app}\nekopullw.exe"; Parameters: "daemon"; StatusMsg: "Restarting nekopull daemon..."; Flags: nowait; Check: WasDaemonRunning
 Filename: "{win}\notepad.exe"; Parameters: """{userappdata}\nekopull\config.toml"""; Description: "Open config.toml in Notepad to add shows"; Flags: postinstall skipifsilent nowait; Check: WasConfigCreated
+Filename: "{app}\nekopullw.exe"; Parameters: "daemon"; Description: "Start nekopull daemon"; Flags: postinstall skipifsilent nowait; Check: ShouldOfferStartDaemon
 
 [Code]
 var
@@ -47,6 +52,7 @@ var
   DefaultsPage: TInputQueryWizardPage;
   OptionsPage: TInputOptionWizardPage;
   ConfigCreated: Boolean;
+  DaemonWasRunning: Boolean;
 
 function ConfigFilePath: string;
 begin
@@ -63,20 +69,34 @@ begin
   Result := ConfigCreated;
 end;
 
-procedure StopDaemon;
+function WasDaemonRunning: Boolean;
+begin
+  Result := DaemonWasRunning;
+end;
+
+function ShouldOfferStartDaemon: Boolean;
+begin
+  Result := (not DaemonWasRunning) and WizardIsTaskSelected('autostart');
+end;
+
+function StopDaemon: Boolean;
 var
   ResultCode: Integer;
 begin
+  Result := False;
   if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM nekopullw.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     if ResultCode = 0 then
+    begin
+      Result := True;
       Sleep(300);
+    end;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopDaemon;
+  DaemonWasRunning := StopDaemon;
   Result := '';
 end;
 
@@ -419,6 +439,7 @@ end;
 procedure InitializeWizard;
 begin
   ConfigCreated := False;
+  DaemonWasRunning := False;
 
   ClientPage := CreateInputQueryPage(
     wpSelectTasks,

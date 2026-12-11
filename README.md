@@ -14,8 +14,9 @@ daemon), adds `nekopull` to `PATH`, and registers logon startup by default. On a
 fresh install, the wizard can create `%APPDATA%\nekopull\config.toml` from your
 client and default filter settings (`resolutions = ["1080p"]`, `Sub levels`
 blank for any level `0=official..3=fansub`, and no `[[show]]` entries yet);
-upgrades stop any running `nekopullw.exe` and keep your existing `config.toml`.
-Open a new terminal afterwards if `PATH` was updated.
+upgrades stop any running `nekopullw.exe`, replace the bundle cleanly, keep your
+existing `config.toml`, and restart the daemon automatically. Open a new
+terminal afterwards if `PATH` was updated.
 
 ### From source (Python 3.11+)
 
@@ -107,8 +108,8 @@ Logs go to `journalctl --user -u nekopull.service`.
 ### Windows
 
 The Windows installer registers `nekopullw.exe daemon` to start at logon by
-default (run `nekopullw daemon` once to start it right away without logging off).
-When installed via `pip`, place a shortcut to `pythonw.exe -m nekopull daemon`
+default, offers to start it on a fresh install, and restarts it automatically on
+upgrades. When installed via `pip`, place a shortcut to `pythonw.exe -m nekopull daemon`
 (from your venv's `Scripts` folder if using one) in your Startup folder
 (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`).
 
