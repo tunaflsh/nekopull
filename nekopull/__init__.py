@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 LOG = logging.getLogger("nekopull")
 
 from .api import (  # noqa: E402
