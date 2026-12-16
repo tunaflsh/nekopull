@@ -293,7 +293,6 @@ def release_from_item(
         season = int(mapped[0].get("season") or 0)
         episode = int(mapped[0].get("episode") or 0)
         absolute = int(mapped[0].get("absolute") or 0) or None
-        aired = _aired(mapped[0], now)
         episode_source = "mapped"
     elif mapped:
         # Several episodes means a pack; record exact covered pairs so split cours stay independent.

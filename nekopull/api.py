@@ -103,6 +103,7 @@ def _fetch_page(
     video_types: list[str] | None = None,
     allow_batch: bool = False,
     private_magnet: bool = True,
+    group_id: str | None = None,
 ) -> tuple[str | None, list[Release]]:
     params = {
         "media_id": media_id,
@@ -111,6 +112,8 @@ def _fetch_page(
     }
     if offset:
         params["offset"] = str(offset)
+    if group_id:
+        params["group_id"] = str(group_id)
     if not allow_batch:
         params["batch"] = "false"
     if levels:
@@ -156,6 +159,7 @@ def _fetch(
     video_types: list[str] | None = None,
     allow_batch: bool = False,
     private_magnet: bool = True,
+    group_id: str | None = None,
     since: int | None = None,
     max_pages: int = _MAX_PAGES,
 ) -> tuple[list[Release], str | None]:
@@ -175,6 +179,7 @@ def _fetch(
             video_types=video_types,
             allow_batch=allow_batch,
             private_magnet=private_magnet,
+            group_id=group_id,
         )
         if isinstance(page_title, str):
             page_title = page_title.strip()
@@ -210,6 +215,7 @@ def fetch_releases(
     video_types: list[str] | None = None,
     allow_batch: bool = False,
     private_magnet: bool = True,
+    group_id: str | None = None,
     since: int | None = None,
     max_pages: int = _MAX_PAGES,
 ) -> list[Release]:
@@ -223,6 +229,7 @@ def fetch_releases(
         video_types=video_types,
         allow_batch=allow_batch,
         private_magnet=private_magnet,
+        group_id=group_id,
         since=since,
         max_pages=max_pages,
     )[0]
@@ -238,6 +245,7 @@ def fetch_feed(
     video_types: list[str] | None = None,
     allow_batch: bool = False,
     private_magnet: bool = True,
+    group_id: str | None = None,
     since: int | None = None,
     max_pages: int = _MAX_PAGES,
 ) -> tuple[list[Release], str | None]:
@@ -251,6 +259,7 @@ def fetch_feed(
         video_types=video_types,
         allow_batch=allow_batch,
         private_magnet=private_magnet,
+        group_id=group_id,
         since=since,
         max_pages=max_pages,
     )

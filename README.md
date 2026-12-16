@@ -181,9 +181,11 @@ All list keys (`levels`, `codec`, `type`, `resolutions`, `groups`, `audio`,
 `subs`) accept either a single value or a list. Setting any list key to `[]` on
 a `[[show]]` entry clears the inherited `[defaults]` list.
 
-Only episodes that have aired are taken. A release whose episode nekoBT has not
-mapped is accepted only up to the latest aired episode, so a mislabelled release
-(`S05E14` for a 12-episode season) or a pre-air stays out.
+Releases that nekoBT maps to an episode are accepted even if the site's listed
+air date is still in the future, such as early streaming drops. A release whose
+episode nekoBT has not mapped is accepted only if that episode has aired or
+falls within the latest aired episode, keeping mislabelled titles like `S05E14`
+for a 12-episode season out.
 
 #### Sub levels
 

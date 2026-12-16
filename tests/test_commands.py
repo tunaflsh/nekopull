@@ -1151,19 +1151,45 @@ class LookupCommandTest(unittest.TestCase):
                 },
             ],
         }
+        releases = [
+            make_release(group="9volt", groups=("9volt",), audio_lang=frozenset({"ja"})),
+            make_release(
+                group="toonshub",
+                groups=("toonshub",),
+                audio_lang=frozenset({"ar", "de", "en", "fr-fr", "ja", "es-419"}),
+            ),
+        ]
         buf = io.StringIO()
         with mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=releases) as fetch_mock, \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="S462", limit=5, group=None, episodes=False))
         self.assertEqual(code, 0)
+        fetch_mock.assert_called_once_with(
+            "", "s462", allow_batch=True, private_magnet=False, group_id=None
+        )
         out = buf.getvalue()
         self.assertIn("s462  2023  Frieren: Beyond Journey's End", out)
         self.assertIn("S01  E01-E02    (1/2 aired, 1 available)", out)
-        self.assertIn("9volt     L3    1 ep  fsub: en", out)
-        self.assertIn("toonshub  L0    1 ep  sub: en, ja, fr-fr, de (+1)", out)
+        self.assertIn("9volt     L3    1 ep  audio: ja; fsub: en", out)
+        self.assertIn(
+            "toonshub  L0    1 ep  audio: ja, en, ar, de (+2); sub: en, ja, fr-fr, de (+1)",
+            out,
+        )
+
+        # Graceful fallback when torrent search fails: still prints sub/fsub without crashing.
+        buf = io.StringIO()
+        with mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", side_effect=nekopull.NekobtError("HTTP 503")), \
+                contextlib.redirect_stdout(buf):
+            code = nekopull.command_lookup(SimpleNamespace(query="S462", limit=5, group=None, episodes=False))
+        self.assertEqual(code, 0)
+        self.assertIn("9volt     L3    1 ep  fsub: en", buf.getvalue())
+        self.assertIn("toonshub  L0    1 ep  sub: en, ja, fr-fr, de (+1)", buf.getvalue())
 
         buf = io.StringIO()
         with mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", side_effect=AssertionError("should not fetch")) , \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=True))
         self.assertEqual(code, 0)
@@ -1207,11 +1233,17 @@ class LookupCommandTest(unittest.TestCase):
             ],
         }
         buf = io.StringIO()
+        er_rel = [make_release(group="erai-raws", groups=("erai-raws",), audio_lang=frozenset({"ja"}))]
         with mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=er_rel) as fetch_mock, \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s1", limit=5, group="ER", episodes=False))
         self.assertEqual(code, 0)
+        fetch_mock.assert_called_once_with(
+            "", "s1", allow_batch=True, private_magnet=False, group_id="g42"
+        )
         out = buf.getvalue()
+        self.assertIn("langs:\n  audio: ja", out)
         self.assertIn("episodes (erai-raws):", out)
         self.assertIn("S01E01", out)
         self.assertIn("L1 web_dl", out)
@@ -1231,6 +1263,7 @@ class LookupCommandTest(unittest.TestCase):
             "nekopull.api.lookup_media",
             return_value=[{"id": "s1", "year": 2025, "title": "One"}, {"id": "s2", "year": 2025, "title": "Two"}],
         ), mock.patch("nekopull.api.media_info", side_effect=lambda _k, mid: sample if mid == "s1" else no_group_sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=[]), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="one", limit=5, group="Erai-raws", episodes=False))
         self.assertEqual(code, 0)
@@ -1270,6 +1303,7 @@ class LookupCommandTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=[]), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
         self.assertEqual(code, 0)
@@ -1285,6 +1319,7 @@ class LookupCommandTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("nekopull.cli._supports_hyperlinks", return_value=True), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=[]), \
                 contextlib.redirect_stdout(buf):
             code = nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group="9volt", episodes=False))
         self.assertEqual(code, 0)
@@ -1296,6 +1331,7 @@ class LookupCommandTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("nekopull.cli._supports_hyperlinks", return_value=False), \
                 mock.patch("nekopull.api.media_info", return_value=sample), \
+                mock.patch("nekopull.api.fetch_releases", return_value=[]), \
                 contextlib.redirect_stdout(buf):
             nekopull.command_lookup(SimpleNamespace(query="s462", limit=5, group=None, episodes=False))
         self.assertNotIn("\x1b]8;;", buf.getvalue())

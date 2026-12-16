@@ -101,9 +101,27 @@ class ReleaseParsingTest(unittest.TestCase):
         release = release_from_item(orphan, EPISODES)
         self.assertEqual((release.season, release.episode), (2, 3))
 
-    def test_announced_episode_is_not_taken(self):
+    def test_mapped_early_release_accepted_while_unmapped_announced_rejected(self):
+        # Mapped releases are trusted even when airDateUtc is TBA or still in the future
+        # (e.g. early streaming drops whose TV broadcast date has not arrived yet).
         announced = dict(ITEM, media_episode_ids=["546148"])
-        self.assertFalse(release_from_item(announced, EPISODES).aired)
+        self.assertTrue(release_from_item(announced, EPISODES).aired)
+        future_eps = {
+            "550836": {
+                "id": 550836,
+                "season": 1,
+                "episode": 12,
+                "absolute": 12,
+                "airDateUtc": "2099-12-18T14:30:00Z",
+            }
+        }
+        early_mapped = dict(ITEM, media_episode_ids=["550836"], title="Overgeared S01E12 1080p")
+        self.assertTrue(release_from_item(early_mapped, future_eps).aired)
+        # Unmapped title guesses matching an unaired episode are still rejected.
+        unmapped_announced = dict(ITEM, media_episode_ids=[], title="[X] Show S03E08 1080p")
+        self.assertFalse(release_from_item(unmapped_announced, EPISODES).aired)
+        unmapped_abs = dict(ITEM, media_episode_ids=[], title="[X] Show - 56 [1080p]")
+        self.assertFalse(release_from_item(unmapped_abs, EPISODES).aired)
 
     def test_unmapped_episode_past_the_last_aired_is_rejected(self):
         # e.g. "S05E14" when the season only has 12 episodes

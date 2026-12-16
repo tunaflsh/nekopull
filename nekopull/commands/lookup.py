@@ -33,10 +33,23 @@ def _format_media_line(
     return f"{pad}{cli._terminal_link(text, url, enabled=links)}"
 
 
-def _format_group_langs(langs: dict) -> str:
+def _sort_audio_langs(codes: set[str] | frozenset[str]) -> list[str]:
+    return sorted(codes, key=lambda c: (0 if c == "ja" else 1 if c == "en" else 2, c))
+
+
+def _format_group_langs(langs: dict, *, audio: list[str] | None = None) -> str:
     parts: list[str] = []
-    for key in ("fsub", "sub"):
-        codes = [str(code) for code in (langs.get(key) or []) if code]
+    audio_codes = (
+        [str(code) for code in audio if code]
+        if audio is not None
+        else [str(code) for code in (langs.get("audio") or []) if code]
+    )
+    entries = [
+        ("audio", audio_codes),
+        ("fsub", [str(code) for code in (langs.get("fsub") or []) if code]),
+        ("sub", [str(code) for code in (langs.get("sub") or []) if code]),
+    ]
+    for key, codes in entries:
         if not codes:
             continue
         shown = ", ".join(codes[:4])
@@ -44,6 +57,46 @@ def _format_group_langs(langs: dict) -> str:
             shown += f" (+{len(codes) - 4})"
         parts.append(f"{key}: {shown}")
     return "; ".join(parts)
+
+
+def _fetch_group_audio_langs(
+    apikey: str, media_id: str, *, group_id: str | None = None
+) -> dict[str, list[str]]:
+    if not media_id:
+        return {}
+    try:
+        releases = api.fetch_releases(
+            apikey,
+            media_id,
+            allow_batch=True,
+            private_magnet=False,
+            group_id=group_id,
+        )
+    except NekobtError as exc:
+        LOG.debug("%s: could not fetch audio languages (%s)", media_id, exc)
+        return {}
+    by_group: dict[str, set[str]] = {}
+    for release in releases:
+        if not release.audio_lang:
+            continue
+        release_groups = release.groups or ((release.group,) if release.group else ())
+        for name in release_groups:
+            by_group.setdefault(name.lower(), set()).update(release.audio_lang)
+    return {name: _sort_audio_langs(codes) for name, codes in by_group.items()}
+
+
+def _group_audio_for_entry(
+    group_entry: dict, audio_by_group: dict[str, list[str]] | None
+) -> list[str] | None:
+    if not audio_by_group:
+        return None
+    for field in ("name", "display_name"):
+        val = group_entry.get(field)
+        if isinstance(val, str):
+            found = audio_by_group.get(val.strip().lower())
+            if found:
+                return found
+    return None
 
 
 def _episode_search_url(
@@ -144,6 +197,7 @@ def _print_media_episodes(
     detailed: bool,
     group_filter: str | None = None,
     links: bool = False,
+    audio_by_group: dict[str, list[str]] | None = None,
 ) -> None:
     episodes = list(info.get("episodes") or [])
     media_id = str(info.get("id") or "")
@@ -162,6 +216,34 @@ def _print_media_episodes(
             if len(matched) == 1
             else group_filter.strip()
         )
+        if matched:
+            merged_audio: set[str] = set()
+            merged_fsub: list[str] = []
+            merged_sub: list[str] = []
+            seen_fsub: set[str] = set()
+            seen_sub: set[str] = set()
+            for group_entry in matched:
+                entry_audio = _group_audio_for_entry(group_entry, audio_by_group)
+                if entry_audio:
+                    merged_audio.update(entry_audio)
+                langs = group_entry.get("langs") or {}
+                for code in langs.get("fsub") or []:
+                    code_s = str(code)
+                    if code_s and code_s not in seen_fsub:
+                        seen_fsub.add(code_s)
+                        merged_fsub.append(code_s)
+                for code in langs.get("sub") or []:
+                    code_s = str(code)
+                    if code_s and code_s not in seen_sub:
+                        seen_sub.add(code_s)
+                        merged_sub.append(code_s)
+            langs_str = _format_group_langs(
+                {"fsub": merged_fsub, "sub": merged_sub},
+                audio=_sort_audio_langs(merged_audio) if merged_audio else None,
+            )
+            if langs_str:
+                print("langs:")
+                print(f"  {langs_str}")
         print(f"episodes ({header_name}):")
         if not matched or not episodes:
             print("  (none)")
@@ -248,7 +330,12 @@ def _print_media_episodes(
         print(f"  {cli._terminal_link(row_text, url, enabled=links)}")
 
 
-def _print_media_groups(info: dict, *, links: bool = False) -> None:
+def _print_media_groups(
+    info: dict,
+    *,
+    links: bool = False,
+    audio_by_group: dict[str, list[str]] | None = None,
+) -> None:
     raw_groups = list(info.get("groups") or [])
     print("groups:")
     if not raw_groups:
@@ -263,7 +350,10 @@ def _print_media_groups(info: dict, *, links: bool = False) -> None:
         level_num = level if isinstance(level, int) else -1
         level_str = f"L{level}" if isinstance(level, int) else "L?"
         ep_count = len(g.get("episodes") or {})
-        langs_str = _format_group_langs(g.get("langs") or {})
+        langs_str = _format_group_langs(
+            g.get("langs") or {},
+            audio=_group_audio_for_entry(g, audio_by_group),
+        )
         rows.append((level_num, ep_count, name, group_id, level_str, langs_str))
     rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
     name_w = max(cli.display_width(r[2]) for r in rows)
@@ -286,16 +376,29 @@ def _print_media_details(
     detailed_episodes: bool,
     group_filter: str | None = None,
     links: bool = False,
+    apikey: str = "",
+    fetch_audio: bool = False,
 ) -> None:
+    audio_by_group: dict[str, list[str]] | None = None
+    media_id = str(info.get("id") or "")
+    if fetch_audio and media_id:
+        if show_groups and info.get("groups"):
+            audio_by_group = _fetch_group_audio_langs(apikey, media_id)
+        elif group_filter is not None:
+            matched = _match_media_groups(info, group_filter)
+            if matched:
+                gid = str(matched[0].get("id") or "") or None if len(matched) == 1 else None
+                audio_by_group = _fetch_group_audio_langs(apikey, media_id, group_id=gid)
     if show_episodes:
         _print_media_episodes(
             info,
             detailed=detailed_episodes,
             group_filter=group_filter,
             links=links,
+            audio_by_group=audio_by_group,
         )
     if show_groups:
-        _print_media_groups(info, links=links)
+        _print_media_groups(info, links=links, audio_by_group=audio_by_group)
 
 
 def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
@@ -334,6 +437,8 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                     detailed_episodes=True,
                     group_filter=group_filter,
                     links=links,
+                    apikey=apikey,
+                    fetch_audio=True,
                 )
                 return 0
             print(
@@ -347,6 +452,8 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                 show_groups=not show_episodes,
                 detailed_episodes=show_episodes,
                 links=links,
+                apikey=apikey,
+                fetch_audio=True,
             )
             return 0
 
@@ -389,5 +496,7 @@ def command_lookup(options: argparse.Namespace, *, apikey: str = "") -> int:
                     or (show_episodes and len(results) == 1),
                     group_filter=group_filter,
                     links=links,
+                    apikey=apikey,
+                    fetch_audio=True,
                 )
     return 0
